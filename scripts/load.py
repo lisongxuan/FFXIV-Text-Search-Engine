@@ -34,6 +34,12 @@ cursor = db.cursor()
 # 使用语言和版本号共同构成表名
 table_name = f"{language}_{versionReplaced}"
 
+# 按语言选择全文索引分词器：
+#   cn/jp（无空格分词）→ ngram；其它（en/de/fr/kr 等空格分词语言）→ 默认"词"分词器。
+# 说明：ngram(2) 用于英文会把 nearly 整表命中（如长英文句命中 93%），故按语言拆分。
+CJK_LANGUAGES = {"cn", "jp"}   # 如需 kr 也走 ngram，把 "kr" 加进来
+FTS_PARSER = " WITH PARSER ngram" if language.strip().lower() in CJK_LANGUAGES else ""
+
 # 检查表是否存在，如果不存在则创建
 cursor.execute(f"SHOW TABLES LIKE '{table_name}'")
 if cursor.fetchone() is None:
@@ -61,11 +67,29 @@ def ensure_index(index_name, ddl):
         db.commit()
         print(f"已为 {table_name} 添加索引 {index_name}")
 
-ensure_index('data', f"ALTER TABLE {table_name} ADD FULLTEXT(data) WITH PARSER ngram")
+ensure_index('data', f"ALTER TABLE {table_name} ADD FULLTEXT(data){FTS_PARSER}")
 ensure_index('idx_name', f"ALTER TABLE {table_name} ADD INDEX idx_name (name)")
 ensure_index('idx_path', f"ALTER TABLE {table_name} ADD INDEX idx_path (path)")
 # 严格等值查询加速：CRC32(data) 函数索引（供 strict_exact 使用，WHERE CRC32(data)=CRC32(:d) AND data=:d）
 ensure_index('idx_crc', f"ALTER TABLE {table_name} ADD INDEX idx_crc ((CRC32(data)))")
+
+# 幂等自愈：若已存在的 FULLTEXT(data) 分词器与本语言期望不符，则重建。
+# 注意：必须"先建新索引 → 再删旧 → 再改名"，不能写成单条 `DROP INDEX data, ADD FULLTEXT KEY data (data)`：
+#       同名同列的单条 ALTER 会被 MySQL 视为"未变更"而跳过，parser 不会改变；
+#       而"先删后建"两步会有一段"没有 FULLTEXT 索引"的窗口，期间 MATCH 查询会报错。
+def ensure_fts_parser():
+    want_ngram = language.strip().lower() in CJK_LANGUAGES
+    cursor.execute(f"SHOW CREATE TABLE {table_name}")
+    ddl = cursor.fetchone()[1]
+    has_ngram = "WITH PARSER `ngram`" in ddl or "WITH PARSER ngram" in ddl
+    if has_ngram != want_ngram:
+        cursor.execute(f"ALTER TABLE {table_name} ADD FULLTEXT KEY data_tmp (data){FTS_PARSER}")
+        cursor.execute(f"ALTER TABLE {table_name} DROP INDEX data")
+        cursor.execute(f"ALTER TABLE {table_name} RENAME INDEX data_tmp TO data")
+        db.commit()
+        print(f"已重建 {table_name} 的 FULLTEXT 分词器（期望 ngram={want_ngram}）")
+
+ensure_fts_parser()
 
 cursor.execute("SHOW TABLES LIKE 'versions'")
 if cursor.fetchone() is None:
