@@ -133,14 +133,28 @@ def cache_if_small(timeout=90):
     return decorator
 
 
+_BUSINESS_PARAM_KEYS = ('data', 'language', 'version', 'languages', 'versions')
+
+
 @app.before_request
 def _guard_get_params():
-    """入口参数护栏：
-    1) data <2 字符（含空串）直接返回空结果，避免 LIKE '%x%'/data='x' 全表扫描；
-    2) 校验 language/version/languages/versions 令牌，防止非法值拼入表名。
+    """入口参数护栏（2026-11-30 修订）。
+
+    0) 只拦截业务 API：未匹配路由（404 扫描）与静态资源直接放行，避免
+       生产上 66% 的扫描流量触发数据库查询；
+    1) data 存在但不足 2 字符 → 返回空结果（避免 LIKE '%x%' 全表扫描）；
+    2) language/version/languages/versions **出现即不得为空**，且
+       languages/versions 必须等长 → 400；
+    3) 校验令牌格式，并对照 versions 表校验 (language, version) 组合 → 400/404。
     """
     if request.method != 'GET':
         return None
+    # (0) 只处理已匹配的业务路由；404 路径/静态资源不查数据库
+    if request.url_rule is None or request.endpoint == 'static':
+        return None
+    if not any(key in request.args for key in _BUSINESS_PARAM_KEYS):
+        return None
+
     data = request.args.get('data')
     if data is not None and len(data.strip()) < MIN_DATA_LEN:
         try:
@@ -154,31 +168,54 @@ def _guard_get_params():
         page = max(1, min(page, MAX_PAGE))
         per_page = max(1, min(per_page, MAX_PER_PAGE))
         return jsonify({'data': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0}}), 200
+
+    # (2) 空参数：出现即不得为空（此前空串会退化成 `_` / `_7_56` 表并 500）
+    for key in ('language', 'version'):
+        if key in request.args and any(not (value or '').strip()
+                                       for value in request.args.getlist(key)):
+            return jsonify({'message': f'empty parameter: {key}'}), 400
+    for key in ('languages', 'versions'):
+        if key in request.args:
+            raw = request.args.get(key) or ''
+            if not raw.strip() or any(not token.strip() for token in raw.split(',')):
+                return jsonify({'message': f'empty parameter: {key}'}), 400
+
+    # (3) 令牌格式
     for key, pattern in (('language', _LANG_RE), ('version', _VER_RE)):
         for value in request.args.getlist(key):
-            if value and not pattern.match(value):
+            if not pattern.match(value.strip()):
                 return jsonify({'message': f'invalid parameter: {key}'}), 400
     for key, pattern in (('languages', _LANG_RE), ('versions', _VER_RE)):
-        raw_args = request.args.get(key)
-        if not raw_args:
+        raw = request.args.get(key)
+        if raw is None:
             continue
-        for token in raw_args.split(','):
-            if token and not pattern.match(token.strip()):
+        for token in raw.split(','):
+            if not pattern.match(token.strip()):
                 return jsonify({'message': f'invalid parameter: {key}'}), 400
-    if not _ensure_known_pairs():
-        return jsonify({'message': 'metadata unavailable'}), 503
-    lang = request.args.get('language')
-    ver = request.args.get('version')
-    if lang and ver and (lang, ver) not in _KNOWN_DATASETS['pairs']:
-        return jsonify({'message': 'dataset not found for the requested language/version'}), 404
+
+    # (4) languages / versions 必须成对且等长（避免 zip 静默截断）
     langs_raw = request.args.get('languages')
     vers_raw = request.args.get('versions')
+    if (langs_raw is None) != (vers_raw is None):
+        return jsonify({'message': 'languages and versions must be provided together'}), 400
+    if langs_raw is not None and len(langs_raw.split(',')) != len(vers_raw.split(',')):
+        return jsonify({'message': 'languages and versions must have the same length'}), 400
+
+    if not _ensure_known_pairs():
+        return jsonify({'message': 'metadata unavailable'}), 503
+
+    lang = request.args.get('language')
+    ver = request.args.get('version')
+    if lang and ver and (lang.strip(), ver.strip()) not in _KNOWN_DATASETS['pairs']:
+        return jsonify({'message': 'dataset not found for the requested language/version'}), 404
     if langs_raw and vers_raw:
         for pair_lang, pair_ver in zip(langs_raw.split(','), vers_raw.split(',')):
             pair_lang, pair_ver = pair_lang.strip(), pair_ver.strip()
-            if pair_lang and pair_ver and (pair_lang, pair_ver) not in _KNOWN_DATASETS['pairs']:
+            if (pair_lang, pair_ver) not in _KNOWN_DATASETS['pairs']:
                 return jsonify({'message': 'dataset not found for the requested language/version'}), 404
     return None
+
+
 
 
 _KNOWN_DATASETS = {'pairs': set(), 'loaded_at': 0.0}
@@ -268,48 +305,140 @@ def search_data(data, query):
         pass
     return results
 
+# ---------------------------------------------------------------------------
+# 跨表（多语言/多版本）搜索统一分页（2026-11-30 重写）
+#
+# 为什么重写：旧实现对每张表各自 LIMIT/OFFSET 再拼接，导致
+#   - 一页返回 表数×per_page 行；
+#   - 同一句（同一 (path,id)）在不同版本/语言里重复出现；
+#   - total 只取第一张表。
+# 新实现把「去重 / 全局排序 / 分页」下推到一条 SQL：
+#   - 句子的唯一标识是 (path, id)，跨语言/版本是同一句的不同译法；
+#   - UNION ALL + GROUP BY (path,id) 去重，score 取各表最大值；
+#   - 再 ORDER BY score DESC, path, id 后 LIMIT/OFFSET；
+#   - total 用 UNION(DISTINCT) 计数，与返回行口径一致。
+# 单表时走简单路径（不 UNION）。MySQL 8 的 ANY_VALUE 用于 GROUP BY 下取非聚合列。
+# ---------------------------------------------------------------------------
+_CROSS_TABLE_MODES = ('natural', 'boolean', 'strict')
+
+
+def _cross_table_where(mode):
+    """返回 WHERE 片段（表名/参数均已由调用方校验：表名来自白名单，值走绑定参数）。"""
+    if mode == 'strict':
+        return "CRC32(data)=CRC32(:kw) AND data=:kw"
+    match_mode = 'NATURAL LANGUAGE MODE' if mode == 'natural' else 'BOOLEAN MODE'
+    return f"MATCH(data) AGAINST (:kw IN {match_mode})"
+
+
+def _cross_table_score_expr(mode, where):
+    return "0 AS score" if mode == 'strict' else f"{where} AS score"
+
+
+def _build_cross_table_sql(mode, table_names, page, per_page):
+    """构建跨表分页 SQL。
+
+    Returns:
+        (page_sql, count_sql, params)
+        params 中 'kw' 由调用方填入；lim/off 已填好。
+    """
+    if mode not in _CROSS_TABLE_MODES:
+        raise ValueError(f'unknown cross-table mode: {mode}')
+    page = max(1, int(page))
+    per_page = max(1, int(per_page))
+    params = {'kw': None, 'lim': per_page, 'off': (page - 1) * per_page}
+    where = _cross_table_where(mode)
+    score_expr = _cross_table_score_expr(mode, where)
+    order = 'path ASC, id ASC' if mode == 'strict' else 'score DESC, path ASC, id ASC'
+
+    rows_parts = [
+        f"SELECT id, name, data, path, {score_expr} FROM {table_name} WHERE {where}"
+        for table_name in table_names
+    ]
+    if len(rows_parts) == 1:
+        page_sql = f"{rows_parts[0]} ORDER BY {order} LIMIT :lim OFFSET :off"
+        count_sql = f"SELECT COUNT(*) FROM {table_names[0]} WHERE {where}"
+        return page_sql, count_sql, params
+
+    page_sql = (
+        "SELECT id, ANY_VALUE(name) AS name, ANY_VALUE(data) AS data, path, MAX(score) AS score "
+        "FROM (" + " UNION ALL ".join(rows_parts) + ") AS cross_rows "
+        "GROUP BY path, id "
+        f"ORDER BY {order} LIMIT :lim OFFSET :off"
+    )
+    count_parts = [f"SELECT path, id FROM {table_name} WHERE {where}" for table_name in table_names]
+    count_sql = "SELECT COUNT(*) FROM (" + " UNION ".join(count_parts) + ") AS cross_keys"
+    return page_sql, count_sql, params
+
+
+def _row_to_dict(row):
+    score = row[4] if len(row) > 4 else 0
+    return {
+        'id': row[0],
+        'name': row[1],
+        'data': row[2],
+        'path': row[3],
+        'score': float(score) if score is not None else 0.0,
+    }
+
+
+def _search_across_tables_python_fallback(keyword, table_names, page, per_page, mode, execute=None):
+    """SQL 层分页失败时的兜底：每表取前 need 行，在内存里去重/排序/分页。
+
+    注意：total 是「扫描到的唯一 (path,id) 数」，深分页时可能偏小；仅用于兜底。
+    """
+    need = max(1, min(page * per_page, 2000))
+    where = _cross_table_where(mode)
+    score_expr = _cross_table_score_expr(mode, where)
+    order = 'path ASC, id ASC' if mode == 'strict' else 'score DESC, path ASC, id ASC'
+    if execute is None:
+        def execute(sql, params):
+            return db.session.execute(text(sql), params).fetchall()
+    merged = {}
+    for table_name in table_names:
+        sql = (f"SELECT id, name, data, path, {score_expr} FROM {table_name} "
+               f"WHERE {where} ORDER BY {order} LIMIT :lim")
+        rows = execute(sql, {'kw': keyword, 'lim': need})
+        for row in rows:
+            key = (row[3], row[0])
+            prev = merged.get(key)
+            if prev is None or (row[4] or 0) > (prev[4] or 0):
+                merged[key] = row
+    ordered = sorted(merged.values(), key=lambda r: (-(r[4] or 0), r[3], r[0]))
+    start = (page - 1) * per_page
+    return [_row_to_dict(r) for r in ordered[start:start + per_page]], len(ordered)
+
+
+def _search_across_tables(keyword, lang_version_tables, page, per_page, mode):
+    """跨表搜索统一入口：返回 (rows, total)。
+
+    rows 的元素是 dict（id/name/data/path/score），已按全局排序并分页；
+    total 是跨表去重后的总条数（与 rows 口径一致）。
+    """
+    table_names = [item[2] for item in lang_version_tables]
+    if not table_names:
+        return [], 0
+    if mode == 'strict' and not (keyword or '').strip():
+        return [], 0
+    page_sql, count_sql, params = _build_cross_table_sql(mode, table_names, page, per_page)
+    params['kw'] = keyword
+    try:
+        rows = db.session.execute(text(page_sql), params).fetchall()
+        total = db.session.execute(text(count_sql), {'kw': keyword}).scalar() or 0
+        return [_row_to_dict(row) for row in rows], int(total)
+    except Exception as exc:  # 兜底：不让分页 SQL 的兼容性问题演变成整站 500
+        print(f"  Warning - cross-table SQL pagination failed ({type(exc).__name__}); "
+              f"falling back to in-memory merge")
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        return _search_across_tables_python_fallback(keyword, table_names, page, per_page, mode)
+
+
 def search_across_tables_paginated(data, lang_version_tables, page, per_page):
-    all_results = []
-    total = 0
-    for language, version, table_name in lang_version_tables:
-        query = text(f"""
-            SELECT id, name, data, path, MATCH (data) AGAINST (:data IN NATURAL LANGUAGE MODE) AS score
-            FROM {table_name}
-            WHERE MATCH (data) AGAINST (:data IN NATURAL LANGUAGE MODE)
-            ORDER BY score DESC
-            LIMIT :limit OFFSET :offset
-        """)
-        # 计算分页参数
-        limit = per_page
-        offset = (page - 1) * per_page
-        query_results = db.session.execute(query, {'data': data, 'limit': limit, 'offset': offset}).fetchall()
-      
-        # 为每个结果添加语言和版本信息
-        for result in query_results:
-            all_results.append({
-                'id': result[0],
-                'name': result[1],
-                'data': result[2],
-                'path': result[3],
-                'score': result[4],
-                'language': language,
-                'version': version
-            })
-      
-        # 更新总数，假设每个表的数据量相同，这里简化处理
-        if total == 0:
-            total_query = text(f"""
-                SELECT COUNT(*)
-                FROM {table_name}
-                WHERE MATCH (data) AGAINST (:data IN NATURAL LANGUAGE MODE)
-            """)
-            total_result = db.session.execute(total_query, {'data': data}).fetchone()
-            total = total_result[0]
+    """多语言/多版本「相似搜索」跨表分页（旧签名保持兼容，返回 (rows, total)）。"""
+    return _search_across_tables(data, lang_version_tables, page, per_page, mode='natural')
 
-    db.session.close()
-
-    # 不需要再次排序，因为每个查询已经按score降序排序
-    return all_results, total
 
 
 
@@ -653,79 +782,15 @@ class ExactMultiDataByData(Resource):
             }
         }
 def include_search_across_tables(data, lang_version_tables, page=1, per_page=10):
-    total_count = 0
-    queries = []
-    print(datetime.datetime.now())
-    # 使用 FULLTEXT(ngram) 索引搜索，避免 LIKE '%...%' 全表扫描；关键词<2字节退化为 LIKE
-    use_fts = len(data.strip()) >= 2
-
-    def _count(table_name):
-        if use_fts:
-            return db.session.execute(
-                text(f"SELECT COUNT(*) FROM {table_name} WHERE MATCH(data) AGAINST (:d IN NATURAL LANGUAGE MODE)"),
-                {'d': data}).scalar()
-        t = Data(table_name)
-        return db.session.execute(select(func.count()).select_from(t).where(t.data.like(f"%{data}%"))).scalar()
-
-    def _select(table_name, limit, offset):
-        if use_fts:
-            return db.session.execute(
-                text(f"SELECT id, name, data, path FROM {table_name} WHERE MATCH(data) AGAINST (:d IN NATURAL LANGUAGE MODE) "
-                     f"ORDER BY MATCH(data) AGAINST (:d IN NATURAL LANGUAGE MODE) DESC LIMIT :lim OFFSET :off"),
-                {'d': data, 'lim': limit, 'off': offset}).fetchall()
-        t = Data(table_name)
-        stmt = select(t.id, t.name, t.data, t.path).where(t.data.like(f"%{data}%")).limit(limit).offset(offset)
-        return db.session.execute(stmt).fetchall()
-
-    # 首先计算总记录数（逐表，使用 FULLTEXT 索引）
-    for language, version, table_name in lang_version_tables:
-        total_count += _count(table_name)
-
-    # 确定从哪个表格开始查询和跳过多少条记录
-    items_to_skip = (page - 1) * per_page
-    items_collected = 0
-
-    for language, version, table_name in lang_version_tables:
-        if items_collected >= per_page:
-            break  # 已收集到足够的条目
-
-        if items_to_skip > 0:
-            # 计算当前表格的记录数
-            table_count = _count(table_name)
-            if items_to_skip >= table_count:
-                # 如果需要跳过的条目数大于当前表格的记录数，则跳过这个表格
-                items_to_skip -= table_count
-                continue
-            else:
-                # 调整查询以跳过部分记录
-                query_results = _select(table_name, per_page - items_collected, items_to_skip)
-                items_to_skip = 0  # 重置跳过的条目数，因为已经开始收集数据
-        else:
-            query_results = _select(table_name, per_page - items_collected, 0)
-
-        for result in query_results:
-            queries.append({
-                'id': result.id,
-                'name': result.name,
-                'data': result.data,
-                'path': result.path,
-                'language': language,
-                'version': version
-            })
-            items_collected += 1
-            if items_collected >= per_page:
-                break  # 已收集到足够的条目
-
-    pagination_info = {
-        'total': total_count,
-        'page': page,
-        'per_page': per_page
-    }
-    print(datetime.datetime.now())
+    """多语言/多版本「关键词包含」跨表搜索（跨表去重 + 全局分页）。"""
+    rows, total = _search_across_tables(data, lang_version_tables, page, per_page, mode='natural')
     return {
-        'data': queries,
-        'pagination': pagination_info
+        'data': rows,
+        'pagination': {'total': total, 'page': page, 'per_page': per_page},
     }
+
+
+
 class IncludeMultiLanguagesDataByData(Resource):
     @cache_if_small()
     def get(self):
@@ -780,115 +845,30 @@ class IncludeMultiLanguagesDataByData(Resource):
         return {'data': results, 'pagination': search_results['pagination']}
  
 def exact_search_across_tables(data, lang_version_tables, page=1, per_page=10):
-    total_count = 0
-    queries = []
-    print(datetime.datetime.now())
-    # 使用 FULLTEXT(ngram) 索引做精确短语匹配，避免 data==... 全表扫描；<2字节退化为等值
-    use_fts = len(data.strip()) >= 2
-    phrase = '"' + data.strip().replace('"', '\\"') + '"'
-
-    def _count(table_name):
-        if use_fts:
-            return db.session.execute(
-                text(f"SELECT COUNT(*) FROM {table_name} WHERE MATCH(data) AGAINST (:d IN BOOLEAN MODE)"),
-                {'d': phrase}).scalar()
-        t = Data(table_name)
-        return db.session.execute(select(func.count()).select_from(t).where(t.data == data)).scalar()
-
-    def _select(table_name, limit, offset):
-        if use_fts:
-            return db.session.execute(
-                text(f"SELECT id, name, data, path FROM {table_name} WHERE MATCH(data) AGAINST (:d IN BOOLEAN MODE) "
-                     f"LIMIT :lim OFFSET :off"),
-                {'d': phrase, 'lim': limit, 'off': offset}).fetchall()
-        t = Data(table_name)
-        stmt = select(t.id, t.name, t.data, t.path).where(t.data == data).limit(limit).offset(offset)
-        return db.session.execute(stmt).fetchall()
-
-    # 首先计算总记录数（逐表，使用 FULLTEXT 索引）
-    for language, version, table_name in lang_version_tables:
-        total_count += _count(table_name)
-
-    # 确定从哪个表格开始查询和跳过多少条记录
-    items_to_skip = (page - 1) * per_page
-    items_collected = 0
-
-    for language, version, table_name in lang_version_tables:
-        if items_collected >= per_page:
-            break  # 已收集到足够的条目
-
-        if items_to_skip > 0:
-            # 计算当前表格的记录数
-            table_count = _count(table_name)
-            if items_to_skip >= table_count:
-                # 如果需要跳过的条目数大于当前表格的记录数，则跳过这个表格
-                items_to_skip -= table_count
-                continue
-            else:
-                # 调整查询以跳过部分记录
-                query_results = _select(table_name, per_page - items_collected, items_to_skip)
-                items_to_skip = 0  # 重置跳过的条目数，因为已经开始收集数据
-        else:
-            query_results = _select(table_name, per_page - items_collected, 0)
-
-        for result in query_results:
-            queries.append({
-                'id': result.id,
-                'name': result.name,
-                'data': result.data,
-                'path': result.path,
-                'language': language,
-                'version': version
-            })
-            items_collected += 1
-            if items_collected >= per_page:
-                break  # 已收集到足够的条目
-
-    pagination_info = {
-        'total': total_count,
-        'page': page,
-        'per_page': per_page
-    }
-    print(datetime.datetime.now())
+    """多语言/多版本「短语精确」跨表搜索（跨表去重 + 全局分页）。"""
+    keyword = data.strip()
+    if len(keyword) < 2:
+        # 与单表路径一致：<2 字符退化为等值匹配（避免 BOOLEAN MODE 短语无意义）
+        rows, total = _search_across_tables(keyword, lang_version_tables, page, per_page, mode='strict')
+    else:
+        phrase = '"' + keyword.replace('"', '\\"') + '"'
+        rows, total = _search_across_tables(phrase, lang_version_tables, page, per_page, mode='boolean')
     return {
-        'data': queries,
-        'pagination': pagination_info
+        'data': rows,
+        'pagination': {'total': total, 'page': page, 'per_page': per_page},
     }
-   
+
+
+
 def strict_exact_search_across_tables(data, lang_version_tables, page=1, per_page=10):
-    # 严格等值：WHERE CRC32(data)=CRC32(:d) AND data=:d
-    # 用 idx_crc 函数索引快速缩小到 CRC32 相同的少量行，再用 data=:d 精查，避免全表扫描。
-    total_count = 0
-    queries = []
-    if not data.strip():
-        return {'data': [], 'pagination': {'total': 0, 'page': page, 'per_page': per_page}}
-    for language, version, table_name in lang_version_tables:
-        total_count += db.session.execute(
-            text(f"SELECT COUNT(*) FROM {table_name} WHERE CRC32(data)=CRC32(:d) AND data=:d"),
-            {'d': data}).scalar()
+    """多语言/多版本「严格等值」跨表搜索（CRC32+等值，跨表去重 + 全局分页）。"""
+    rows, total = _search_across_tables(data, lang_version_tables, page, per_page, mode='strict')
+    return {
+        'data': rows,
+        'pagination': {'total': total, 'page': page, 'per_page': per_page},
+    }
 
-    items_to_skip = (page - 1) * per_page
-    items_collected = 0
-    for language, version, table_name in lang_version_tables:
-        if items_collected >= per_page:
-            break
-        if items_to_skip > 0:
-            stmt = text(f"SELECT id, name, data, path FROM {table_name} WHERE CRC32(data)=CRC32(:d) AND data=:d "
-                        f"ORDER BY id, path LIMIT :lim OFFSET :off")
-            rows = db.session.execute(stmt, {'d': data, 'lim': per_page - items_collected, 'off': items_to_skip}).fetchall()
-            items_to_skip = 0
-        else:
-            stmt = text(f"SELECT id, name, data, path FROM {table_name} WHERE CRC32(data)=CRC32(:d) AND data=:d "
-                        f"ORDER BY id, path LIMIT :lim")
-            rows = db.session.execute(stmt, {'d': data, 'lim': per_page - items_collected}).fetchall()
 
-        for r in rows:
-            queries.append({'id': r.id, 'name': r.name, 'data': r.data, 'path': r.path, 'language': language, 'version': version})
-            items_collected += 1
-            if items_collected >= per_page:
-                break
-
-    return {'data': queries, 'pagination': {'total': total_count, 'page': page, 'per_page': per_page}}
 
 class StrictExactMultiLanguagesDataByData(Resource):
     @cache_if_small()
