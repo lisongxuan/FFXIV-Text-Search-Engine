@@ -1,0 +1,42 @@
+# requirements.lock - 由生产 venv 的 `pip freeze` 生成（2026-11-27）
+# 用途：复现与审计；安装请优先 `pip install -r requirements.txt`，
+# 全量精确复现时：pip install -r requirements.lock
+aniso8601==9.0.1
+APScheduler==3.10.4
+blinker==1.8.2
+cachelib==0.9.0
+certifi==2024.6.2
+cffi==2.1.1
+charset-normalizer==3.3.2
+click==8.1.7
+colorama==0.4.6
+cryptography==50.0.2
+Flask==3.0.3
+Flask-Caching==2.3.0
+Flask-Cors==4.0.1
+Flask-RESTful==0.3.10
+Flask-SQLAlchemy==3.1.1
+greenlet==3.0.3
+gunicorn==23.0.0
+idna==3.7
+itsdangerous==2.2.0
+Jinja2==3.1.4
+MarkupSafe==2.1.5
+mysql==0.0.3
+mysql-connector-python==8.4.0
+mysqlclient==2.2.4
+numpy==2.0.0
+packaging==24.2
+pandas==2.2.2
+pycparser==3.12
+PyMySQL==1.1.1
+python-dateutil==2.9.0.post0
+pytz==2024.1
+requests==2.32.3
+six==1.16.0
+SQLAlchemy==2.0.31
+typing_extensions==4.12.2
+tzdata==2024.1
+tzlocal==5.2
+urllib3==2.2.2
+Werkzeug==3.0.3

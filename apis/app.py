@@ -1,11 +1,13 @@
-from flask import Flask,jsonify
+from flask import Flask,jsonify,request
 from flask_restful import Resource, Api, reqparse
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy import desc, func, text, MetaData, Table, create_engine, select, union_all, literal, or_
+from sqlalchemy import desc, func, text, MetaData, Table, create_engine, select, union_all, literal, or_, tuple_
 from sqlalchemy.orm import sessionmaker
 import configparser
 import datetime
+import time
+from functools import wraps
 from flask_cors import CORS
 import re
 from flask_caching import Cache
@@ -27,18 +29,175 @@ cors=api_config['cors']
 app = Flask(__name__)
 CORS(app)
 api = Api(app)
-app.config['SQLALCHEMY_POOL_SIZE'] = 10
-app.config['SQLALCHEMY_MAX_OVERFLOW'] = 20
 app.config['SQLALCHEMY_DATABASE_URI'] = f'mysql+pymysql://{user}:{password}@{host}:{port}/{database}'
-app.config['SQLALCHEMY_POOL_RECYCLE'] = 1800
-app.config['SQLALCHEMY_POOL_PRE_PING'] = True
-app.config['SQLALCHEMY_POOL_SIZE'] = 10
-app.config['SQLALCHEMY_POOL_TIMEOUT'] = 20
-cache = Cache(app, config={'CACHE_TYPE': 'simple'})
+# 2026-11-27: Flask-SQLAlchemy 3.x 只读取 SQLALCHEMY_ENGINE_OPTIONS；
+# 旧 SQLALCHEMY_POOL_* 键在 3.x 被忽略（曾导致 MySQL 重启后连接池死连接返回 500）。
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+    'pool_size': 5,
+    'max_overflow': 10,
+    'pool_recycle': 600,
+    'pool_pre_ping': True,
+    'pool_timeout': 20,
+    'connect_args': {
+        'connect_timeout': 5,
+        'read_timeout': 30,
+        'write_timeout': 30,
+    },
+}
+cache = Cache(app, config={'CACHE_TYPE': 'simple', 'CACHE_THRESHOLD': 120, 'CACHE_DEFAULT_TIMEOUT': 90})
 db = SQLAlchemy(app)
 Base = declarative_base()
 
+# ---------------- 2026-11-27 慢请求优化（A 类，不含数据库结构变更） ----------------
+MAX_PER_PAGE = 100
+MAX_PAGE = 500
+MAX_TABLE_COUNT = 4
+MIN_DATA_LEN = 2
+_LANG_RE = re.compile(r'^[A-Za-z]{2,3}$')
+_VER_RE = re.compile(r'^\d{1,3}(?:\.\d{1,3})*$')
+
+
+def _dedupe_limited(values, limit=MAX_TABLE_COUNT):
+    out, seen = [], set()
+    for value in values:
+        value = (value or '').strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def parse_limited(parser):
+    """reqparse 统一后处理：限制 page/per_page，去重并限制 languages/versions 表数。"""
+    args = parser.parse_args()
+    try:
+        page = int(args.get('page') or 1)
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        per_page = int(args.get('per_page') or 10)
+    except (TypeError, ValueError):
+        per_page = 10
+    if 'page' in args:
+        args['page'] = max(1, min(page, MAX_PAGE))
+    if 'per_page' in args:
+        args['per_page'] = max(1, min(per_page, MAX_PER_PAGE))
+    langs = [x for x in (args.get('languages') or '').split(',') if x.strip()]
+    vers = [x for x in (args.get('versions') or '').split(',') if x.strip()]
+    if langs and vers:
+        # languages 与 versions 是平行数组，必须成对去重，不能分别去重（否则相同版本会被折叠、语言错位）
+        pairs, seen = [], set()
+        for lang_item, ver_item in zip(langs, vers):
+            lang_item, ver_item = lang_item.strip(), ver_item.strip()
+            key = (lang_item, ver_item)
+            if not lang_item or not ver_item or key in seen:
+                continue
+            seen.add(key)
+            pairs.append(key)
+            if len(pairs) >= MAX_TABLE_COUNT:
+                break
+        args['languages'] = ','.join(l for l, _ in pairs)
+        args['versions'] = ','.join(v for _, v in pairs)
+    elif args.get('languages'):
+        args['languages'] = ','.join(_dedupe_limited(langs))
+    elif args.get('versions'):
+        args['versions'] = ','.join(_dedupe_limited(vers))
+    return args
+
+
+def cache_if_small(timeout=90):
+    """仅缓存小分页查询（page<=2 且 per_page<=20），避免大响应占用进程内内存。"""
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                page = int(request.args.get('page', 1))
+                per_page = int(request.args.get('per_page', 10))
+            except (TypeError, ValueError):
+                return fn(*args, **kwargs)
+            if 1 <= page <= 2 and 1 <= per_page <= 20:
+                return cache.cached(timeout=timeout, query_string=True)(fn)(*args, **kwargs)
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+@app.before_request
+def _guard_get_params():
+    """入口参数护栏：
+    1) data <2 字符（含空串）直接返回空结果，避免 LIKE '%x%'/data='x' 全表扫描；
+    2) 校验 language/version/languages/versions 令牌，防止非法值拼入表名。
+    """
+    if request.method != 'GET':
+        return None
+    data = request.args.get('data')
+    if data is not None and len(data.strip()) < MIN_DATA_LEN:
+        try:
+            page = int(request.args.get('page', 1))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            per_page = int(request.args.get('per_page', 10))
+        except (TypeError, ValueError):
+            per_page = 10
+        page = max(1, min(page, MAX_PAGE))
+        per_page = max(1, min(per_page, MAX_PER_PAGE))
+        return jsonify({'data': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0}}), 200
+    for key, pattern in (('language', _LANG_RE), ('version', _VER_RE)):
+        for value in request.args.getlist(key):
+            if value and not pattern.match(value):
+                return jsonify({'message': f'invalid parameter: {key}'}), 400
+    for key, pattern in (('languages', _LANG_RE), ('versions', _VER_RE)):
+        raw_args = request.args.get(key)
+        if not raw_args:
+            continue
+        for token in raw_args.split(','):
+            if token and not pattern.match(token.strip()):
+                return jsonify({'message': f'invalid parameter: {key}'}), 400
+    if not _ensure_known_pairs():
+        return jsonify({'message': 'metadata unavailable'}), 503
+    lang = request.args.get('language')
+    ver = request.args.get('version')
+    if lang and ver and (lang, ver) not in _KNOWN_DATASETS['pairs']:
+        return jsonify({'message': 'dataset not found for the requested language/version'}), 404
+    langs_raw = request.args.get('languages')
+    vers_raw = request.args.get('versions')
+    if langs_raw and vers_raw:
+        for pair_lang, pair_ver in zip(langs_raw.split(','), vers_raw.split(',')):
+            pair_lang, pair_ver = pair_lang.strip(), pair_ver.strip()
+            if pair_lang and pair_ver and (pair_lang, pair_ver) not in _KNOWN_DATASETS['pairs']:
+                return jsonify({'message': 'dataset not found for the requested language/version'}), 404
+    return None
+
+
+_KNOWN_DATASETS = {'pairs': set(), 'loaded_at': 0.0}
+
+
+def _ensure_known_pairs():
+    """缓存 Versions 表中的 (language, version) 组合（300s），用于提前拒绝不存在的表，
+    避免把 'table doesn't exist' 变成 500/traceback。"""
+    now = time.time()
+    if _KNOWN_DATASETS['pairs'] and now - _KNOWN_DATASETS['loaded_at'] < 300:
+        return True
+    try:
+        rows = db.session.execute(select(Versions.language, Versions.version).distinct()).fetchall()
+        _KNOWN_DATASETS['pairs'] = {(str(r[0]), str(r[1])) for r in rows if r[0] and r[1]}
+        _KNOWN_DATASETS['loaded_at'] = now
+        return True
+    except Exception:
+        return False
+# -------------------------------------------------------------------------------
+
+_DATA_MODEL_CACHE = {}
+
+
 def Data(table_name):
+    cached = _DATA_MODEL_CACHE.get(table_name)
+    if cached is not None:
+        return cached
     class DynamicDataModel(Base):
         __tablename__ = table_name
         __table_args__ = {'extend_existing': True}  
@@ -46,6 +205,7 @@ def Data(table_name):
         name = db.Column(db.String)
         data = db.Column(db.String)
         path = db.Column(db.String, primary_key=True)
+    _DATA_MODEL_CACHE[table_name] = DynamicDataModel
     return DynamicDataModel
 
 class Versions(db.Model):
@@ -170,7 +330,7 @@ class LatestVersionOfLanguage(Resource):
     def get(self):
         parser = reqparse.RequestParser()
         parser.add_argument('language', required=True, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
         latest_version = db.session.query(
             Versions.language,
             func.max(Versions.version).label('latest_version')
@@ -192,6 +352,7 @@ class LatestVersionByLanguage(Resource):
         return [{lang: version} for lang, version in latest_versions]
 
 class DataByData(Resource):
+    @cache_if_small()
     def get(self):
         print(datetime.datetime.now())
         parser = reqparse.RequestParser()
@@ -201,7 +362,7 @@ class DataByData(Resource):
         # 添加分页参数
         parser.add_argument('page', type=int, required=False, default=1, location='args')
         parser.add_argument('per_page', type=int, required=False, default=10, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         table_name = get_table_name(args['language'], args['version'])
         data_table = Data(table_name)
@@ -224,6 +385,7 @@ class DataByData(Resource):
         }
 
 class MultiDataByData(Resource):
+    @cache_if_small()
     def get(self):
         print(datetime.datetime.now())
         parser = reqparse.RequestParser()
@@ -235,7 +397,7 @@ class MultiDataByData(Resource):
         # 分页参数保持不变
         parser.add_argument('page', type=int, required=False, default=1, location='args')
         parser.add_argument('per_page', type=int, required=False, default=10, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -258,15 +420,9 @@ class MultiDataByData(Resource):
         for language, version in zip(languages, versions):
             table_name = get_table_name(language, version)
             data_table = Data(table_name)
-            # 优化：只查询当前页相关的数据
-            for attr in dir(data_table):
-                try:
-                    print("data_table.%s = %r" % (attr, getattr(data_table, attr)))
-                except (AttributeError, NotImplementedError):
-                    print("data_table.%s is not accessible or not implemented" % attr)
+            # 优化：只查询当前页相关的数据（用 (path,id) 行构造器替代 path IN/ id IN）
             all_data = db.session.query(data_table).filter(
-                data_table.path.in_([path for path, _ in paths_ids]),
-                data_table.id.in_([id for _, id in paths_ids])
+                tuple_(data_table.path, data_table.id).in_(list(paths_ids))
             ).all()
           
             # 将查询结果存储在映射中
@@ -293,6 +449,7 @@ class MultiDataByData(Resource):
         }
   
 class MultiLanguagesDataByData(Resource):
+    @cache_if_small()
     def get(self):
         print(datetime.datetime.now())
         parser = reqparse.RequestParser()
@@ -301,7 +458,7 @@ class MultiLanguagesDataByData(Resource):
         parser.add_argument('versions', required=True, location='args')
         parser.add_argument('page', type=int, required=False, default=1, location='args')
         parser.add_argument('per_page', type=int, required=False, default=10, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -349,6 +506,7 @@ class MultiLanguagesDataByData(Resource):
 
 
 class IncludeMultiDataByData(Resource):
+    @cache_if_small()
     def get(self):
         print(datetime.datetime.now())
         parser = reqparse.RequestParser()
@@ -359,7 +517,7 @@ class IncludeMultiDataByData(Resource):
         parser.add_argument('versions', required=True, location='args')
         parser.add_argument('page', type=int, required=False, default=1, location='args')
         parser.add_argument('per_page', type=int, required=False, default=10, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -389,15 +547,13 @@ class IncludeMultiDataByData(Resource):
             return {'data': [], 'pagination': {'page': args['page'], 'per_page': args['per_page'], 'total': total_query}}
 
         paths_ids = set((initresult['path'], initresult['id']) for initresult in initResults)
-        paths, ids = zip(*paths_ids)  # 解包paths和ids
         data_mapping = {}
         for language, version in zip(languages, versions):
             table_name = get_table_name(language, version)
             data_table = Data(table_name)
             # 优化数据检索
             all_data = db.session.query(data_table).filter(
-                data_table.path.in_(paths),
-                data_table.id.in_(ids)
+                tuple_(data_table.path, data_table.id).in_(list(paths_ids))
             ).all()
           
             for data in all_data:
@@ -419,6 +575,7 @@ class IncludeMultiDataByData(Resource):
             }
         }
 class ExactMultiDataByData(Resource):
+    @cache_if_small()
     def get(self):
         print(datetime.datetime.now())
         parser = reqparse.RequestParser()
@@ -429,7 +586,7 @@ class ExactMultiDataByData(Resource):
         parser.add_argument('versions', required=True, location='args')
         parser.add_argument('page', type=int, required=False, default=1, location='args')  # 分页参数
         parser.add_argument('per_page', type=int, required=False, default=10, location='args')  # 分页参数
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -457,7 +614,6 @@ class ExactMultiDataByData(Resource):
             return {'data': [], 'pagination': {'page': args['page'], 'per_page': args['per_page'], 'total': total_query}}
 
         paths_ids = set((initresult['path'], initresult['id']) for initresult in initResults)
-        paths, ids = zip(*paths_ids)  # 解包paths和ids
         data_mapping = {}
         print(datetime.datetime.now())
         # 优化数据检索
@@ -465,8 +621,7 @@ class ExactMultiDataByData(Resource):
             table_name = get_table_name(language, version)
             data_table = Data(table_name)
             stmt = select(data_table.id, data_table.data, data_table.path).where(
-                data_table.path.in_(paths),
-                data_table.id.in_(ids)
+                tuple_(data_table.path, data_table.id).in_(list(paths_ids))
             )
             all_data = db.session.execute(stmt).fetchall()
 
@@ -565,6 +720,7 @@ def include_search_across_tables(data, lang_version_tables, page=1, per_page=10)
         'pagination': pagination_info
     }
 class IncludeMultiLanguagesDataByData(Resource):
+    @cache_if_small()
     def get(self):
         print(datetime.datetime.now())
         parser = reqparse.RequestParser()
@@ -574,7 +730,7 @@ class IncludeMultiLanguagesDataByData(Resource):
         # 解析分页参数
         parser.add_argument('page', type=int, location='args', default=1)
         parser.add_argument('per_page', type=int, location='args', default=10)
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -728,6 +884,7 @@ def strict_exact_search_across_tables(data, lang_version_tables, page=1, per_pag
     return {'data': queries, 'pagination': {'total': total_count, 'page': page, 'per_page': per_page}}
 
 class StrictExactMultiLanguagesDataByData(Resource):
+    @cache_if_small()
     def get(self):
         parser = reqparse.RequestParser()
         parser.add_argument('data', required=True, location='args')
@@ -735,7 +892,7 @@ class StrictExactMultiLanguagesDataByData(Resource):
         parser.add_argument('versions', required=True, location='args')
         parser.add_argument('page', type=int, location='args', default=1)
         parser.add_argument('per_page', type=int, location='args', default=10)
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -753,8 +910,7 @@ class StrictExactMultiLanguagesDataByData(Resource):
             table_name = get_table_name(language, version)
             data_table = Data(table_name)
             all_data = db.session.query(data_table).filter(
-                data_table.path.in_([p for p, _ in paths_ids]),
-                data_table.id.in_([i for _, i in paths_ids])
+                tuple_(data_table.path, data_table.id).in_(list(paths_ids))
             ).all()
             for d in all_data:
                 key = (d.path, d.id)
@@ -768,6 +924,7 @@ class StrictExactMultiLanguagesDataByData(Resource):
         return {'data': results, 'pagination': {'page': args['page'], 'per_page': args['per_page'], 'total': total}}
 
 class StrictExactDataByData(Resource):
+    @cache_if_small()
     def get(self):
         parser = reqparse.RequestParser()
         parser.add_argument('data', required=True, location='args')
@@ -777,7 +934,7 @@ class StrictExactDataByData(Resource):
         parser.add_argument('versions', required=True, location='args')
         parser.add_argument('page', type=int, required=False, default=1, location='args')
         parser.add_argument('per_page', type=int, required=False, default=10, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -801,14 +958,12 @@ class StrictExactDataByData(Resource):
             return {'data': [], 'pagination': {'page': args['page'], 'per_page': args['per_page'], 'total': total_query}}
 
         paths_ids = set((r['path'], r['id']) for r in initResults)
-        paths, ids = zip(*paths_ids)
         data_mapping = {}
         for language, version in zip(languages, versions):
             table_name = get_table_name(language, version)
             data_table = Data(table_name)
             all_data = db.session.query(data_table).filter(
-                data_table.path.in_(paths),
-                data_table.id.in_(ids)
+                tuple_(data_table.path, data_table.id).in_(list(paths_ids))
             ).all()
             for d2 in all_data:
                 key = (d2.path, d2.id)
@@ -822,6 +977,7 @@ class StrictExactDataByData(Resource):
         return {'data': results, 'pagination': {'page': args['page'], 'per_page': args['per_page'], 'total': total_query}}
 
 class ExactMultiLanguagesDataByData(Resource):
+    @cache_if_small()
     def get(self):
         print(datetime.datetime.now())
         parser = reqparse.RequestParser()
@@ -830,7 +986,7 @@ class ExactMultiLanguagesDataByData(Resource):
         parser.add_argument('versions', required=True, location='args')
         parser.add_argument('page', type=int, location='args', default=1)
         parser.add_argument('per_page', type=int, location='args', default=10)
-        args = parser.parse_args()
+        args = parse_limited(parser)
 
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
@@ -873,7 +1029,7 @@ class DataByPath(Resource):
         parser.add_argument('path', required=True, location='args')
         parser.add_argument('language', required=True, location='args')
         parser.add_argument('version', required=True, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
         table_name = get_table_name(args['language'], args['version'])
         data_table = Data(table_name)
         data = db.session.query(data_table).filter_by(path=args['path']).all()
@@ -891,7 +1047,7 @@ class DataAroundPathAndId(Resource):
         parser.add_argument('language', required=True, location='args')
         parser.add_argument('version', required=True, location='args')
         parser.add_argument('near_range', required=False, type=int, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
         table_name = get_table_name(args['language'], args['version'])
         data_table = Data(table_name)
 
@@ -918,7 +1074,7 @@ class MultiLanguagesDataByPathAndId(Resource):
         parser.add_argument('id', required=True, location='args')
         parser.add_argument('languages', required=True, location='args')
         parser.add_argument('versions', required=True, location='args')
-        args = parser.parse_args()
+        args = parse_limited(parser)
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
         results = []
@@ -941,7 +1097,7 @@ class MultiLanguagesDataAroundName(Resource):
         parser.add_argument('languages', required=True, location='args')
         parser.add_argument('versions', required=True, location='args')
         parser.add_argument('near_range', required=False, type=int, location='args', default=10)
-        args = parser.parse_args()
+        args = parse_limited(parser)
       
         languages = args['languages'].split(',')
         versions = args['versions'].split(',')
