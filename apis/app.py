@@ -108,6 +108,14 @@ def parse_limited(parser):
     return args
 
 
+def count_fulltext_rows(model, data):
+    """直接 COUNT(*) FROM table WHERE MATCH(...)；避免 SQLAlchemy Query.count() 生成
+    外层 SELECT count(*) FROM (SELECT ...) 的子查询形态（后者会额外扫描/物化）。"""
+    return int(db.session.query(func.count()).select_from(model).filter(
+        text("MATCH (data) AGAINST (:data IN NATURAL LANGUAGE MODE)")
+    ).params(data=data).scalar() or 0)
+
+
 def cache_if_small(timeout=90):
     """仅缓存小分页查询（page<=2 且 per_page<=20），避免大响应占用进程内内存。"""
     def decorator(fn):
@@ -368,7 +376,7 @@ class DataByData(Resource):
         data_table = Data(table_name)
 
         # 计算总数据量
-        total = db.session.query(data_table).filter(text("MATCH (data) AGAINST (:data IN NATURAL LANGUAGE MODE) ")).params(data=args['data']).count()
+        total = count_fulltext_rows(data_table, args['data'])
 
         # 修改查询以支持分页
         data = db.session.query(data_table).filter(text("MATCH (data) AGAINST (:data IN NATURAL LANGUAGE MODE)")).params(data=args['data']).paginate(page=args['page'], per_page=args['per_page'], error_out=False).items
@@ -406,7 +414,7 @@ class MultiDataByData(Resource):
 
         # 优化：只查询当前页的数据
         query = db.session.query(data_table).filter(text("MATCH (data) AGAINST (:data IN NATURAL LANGUAGE MODE)")).params(data=args['data'])
-        total = query.count()  # 计算总数据量
+        total = count_fulltext_rows(data_table, args['data'])  # 直接 COUNT，避免额外子查询扫描
         data = query.offset((args['page'] - 1) * args['per_page']).limit(args['per_page']).all()
 
         initResults = [{'id': d.id, 'name': d.name, 'data': d.data, 'path': d.path} for d in data]
@@ -479,8 +487,7 @@ class MultiLanguagesDataByData(Resource):
             data_table = Data(table_name)
             # 优化：使用更有效的查询条件
             all_data = db.session.query(data_table).filter(
-                data_table.path.in_([path for path, _ in paths_ids]),
-                data_table.id.in_([id for _, id in paths_ids])
+                tuple_(data_table.path, data_table.id).in_(list(paths_ids))
             ).all()
           
             for data in all_data:
