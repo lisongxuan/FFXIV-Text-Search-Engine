@@ -23,8 +23,19 @@ sys.path.insert(0, str(APIS_DIR))
 
 
 @pytest.fixture(scope="session")
-def app_module():
-    """导入 app.py（该模块以相对路径读取 config.txt，需在 apis/ 目录下导入）。"""
+def app_module(tmp_path_factory):
+    """导入 app.py。
+
+    2026-12-01：通过 FFXIV_CONFIG 指向临时配置，测试不再依赖未跟踪的 apis/config.txt，
+    干净 clone / CI 也能直接跑。数据库只配置不连接（host 127.0.0.1:1）。
+    """
+    cfg = tmp_path_factory.mktemp("ffxiv-cfg") / "config.txt"
+    cfg.write_text(
+        "[database]\nhost=127.0.0.1\nport=1\nuser=u\npassword=p\ndatabase=d\n\n"
+        "[api]\nnear_range=10\ncors=*\n",
+        encoding="utf-8",
+    )
+    os.environ["FFXIV_CONFIG"] = str(cfg)
     old_cwd = os.getcwd()
     os.chdir(APIS_DIR)
     try:
@@ -48,8 +59,8 @@ def guard_env(app_module, monkeypatch):
     return app_module
 
 
-def _run_guard(module, path):
-    with module.app.test_request_context(path):
+def _run_guard(module, path, method="GET"):
+    with module.app.test_request_context(path, method=method):
         return module._guard_get_params()
 
 
@@ -141,6 +152,86 @@ def test_valid_multi_language_request_passes(guard_env):
     )
     assert result is None
 
+# --- 2026-12-01 安全/一致性回归 -------------------------------------------
+def test_head_is_guarded_like_get(guard_env):
+    """HEAD 也必须走参数校验（Flask 自动把 HEAD 交给 GET handler）。"""
+    result = _run_guard(
+        guard_env,
+        "/data_by_data?data=abcd&language=zz&version=9.9",
+        method="HEAD",
+    )
+    assert _status(result) == 404
+
+
+def test_head_valid_request_passes(guard_env):
+    result = _run_guard(
+        guard_env,
+        "/data_by_data?data=abcd&language=cn&version=7.56",
+        method="HEAD",
+    )
+    assert result is None
+
+
+def test_head_invalid_pair_via_client(guard_env):
+    """经 Flask test_client 验证：HEAD 也返回 JSON 404，不会落到 500。"""
+    client = guard_env.app.test_client()
+    resp = client.head("/data_by_data?data=abcd&language=zz&version=9.9")
+    assert resp.status_code == 404
+    # HEAD 按 HTTP 规范不返回 body；状态码与 GET 一致即可
+
+
+def test_get_invalid_pair_via_client(guard_env):
+    client = guard_env.app.test_client()
+    resp = client.get("/data_by_data?data=abcd&language=zz&version=9.9")
+    assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("lang", ["cn%20", "%20cn", "cn%09"])
+def test_padded_single_language_is_normalized(guard_env, lang):
+    """单值前后空白应被规范化（而不是通过校验后拿原始值拼表名导致 500）。"""
+    result = _run_guard(
+        guard_env,
+        f"/data_by_data?data=abcd&language={lang}&version=7.56",
+    )
+    assert result is None
+
+
+def test_too_many_pairs_returns_400(guard_env):
+    result = _run_guard(
+        guard_env,
+        "/include_multi_data_by_data?data=abcd&language=cn&version=7.56"
+        "&languages=cn,cn,cn,cn,cn&versions=7.56,7.5,7.45,7.4,7.3",
+    )
+    assert _status(result) == 400
+
+
+def test_short_data_still_validates_version(guard_env):
+    """data 短于 2 不应绕过参数校验（旧实现会先返回 200）。"""
+    result = _run_guard(
+        guard_env,
+        "/data_by_data?data=x&language=cn&version=9.99",
+    )
+    assert _status(result) == 404
+
+
+def test_get_table_name_rejects_injection(app_module, monkeypatch):
+    monkeypatch.setattr(app_module, "_KNOWN_DATASETS", {
+        "pairs": {("cn", "7.56")}, "loaded_at": 1e18,
+    })
+    with pytest.raises(app_module.DatasetError):
+        app_module.get_table_name("cn WHERE 1=0 --", "7.56")
+    assert app_module.get_table_name("cn", "7.56 ") == "cn_7_56"
+    assert app_module.get_table_name(" cn ", "7.56") == "cn_7_56"
+    with pytest.raises(app_module.DatasetError):
+        app_module.get_table_name("zz", "7.56")
+
+
+def test_data_rejects_invalid_table_name(app_module):
+    with pytest.raises(app_module.DatasetError):
+        app_module.Data("cn;DROP TABLE x")
+    with pytest.raises(app_module.DatasetError):
+        app_module.Data("_")
+
 
 # ---------------------------------------------------------------------------
 # parse_limited：成对去重 + 上限
@@ -175,6 +266,23 @@ def test_parse_limited_caps_page_and_per_page(app_module):
     args = app_module.parse_limited(parser)
     assert args["page"] == app_module.MAX_PAGE
     assert args["per_page"] == app_module.MAX_PER_PAGE
+
+
+def test_parse_limited_rejects_too_many_pairs(app_module):
+    parser = _FakeParser({
+        "data": "x",
+        "languages": "cn,cn,cn,cn,cn",
+        "versions": "7.56,7.5,7.45,7.4,7.3",
+    })
+    with pytest.raises(app_module.DatasetError):
+        app_module.parse_limited(parser)
+
+
+def test_parse_limited_strips_single_values(app_module):
+    parser = _FakeParser({"data": "x", "language": " cn ", "version": " 7.56 "})
+    args = app_module.parse_limited(parser)
+    assert args["language"] == "cn"
+    assert args["version"] == "7.56"
 
 
 # ---------------------------------------------------------------------------

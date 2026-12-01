@@ -6,6 +6,7 @@ from sqlalchemy import desc, func, text, MetaData, Table, create_engine, select,
 from sqlalchemy.orm import sessionmaker
 import configparser
 import datetime
+import os
 import time
 from functools import wraps
 from flask_cors import CORS
@@ -13,9 +14,10 @@ import re
 from flask_caching import Cache
 
 
-# 读取配置文件
+# 读取配置文件（FFXIV_CONFIG 可指向 CI/临时配置，避免测试依赖未跟踪的 config.txt）
+CONFIG_PATH = os.environ.get('FFXIV_CONFIG', 'config.txt')
 config = configparser.ConfigParser()
-config.read('config.txt')
+config.read(CONFIG_PATH)
 # 获取数据库配置
 db_config = config['database']
 host = db_config['host']
@@ -48,6 +50,23 @@ cache = Cache(app, config={'CACHE_TYPE': 'simple', 'CACHE_THRESHOLD': 120, 'CACH
 db = SQLAlchemy(app)
 Base = declarative_base()
 
+
+class DatasetError(Exception):
+    """参数/数据集错误：由入口护栏或 get_table_name 抛出，统一返回 JSON。"""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+@app.errorhandler(DatasetError)
+def _handle_dataset_error(exc):
+    return jsonify({'message': str(exc)}), exc.status
+
+
+# 动态表名白名单：<lang>_<version with dots replaced>，例如 cn_7_56 / en_7_05
+_TABLE_RE = re.compile(r'^[A-Za-z]{2,3}_\d{1,3}(?:_\d{1,3})*$')
+
 # ---------------- 2026-11-27 慢请求优化（A 类，不含数据库结构变更） ----------------
 MAX_PER_PAGE = 100
 MAX_PAGE = 500
@@ -71,8 +90,17 @@ def _dedupe_limited(values, limit=MAX_TABLE_COUNT):
 
 
 def parse_limited(parser):
-    """reqparse 统一后处理：限制 page/per_page，去重并限制 languages/versions 表数。"""
+    """reqparse 统一后处理：限制 page/per_page，去重并限制 languages/versions 表数。
+
+    2026-12-01：单值 language/version 也做 strip（护栏校验的是 strip 后的值，
+    执行侧必须使用同一个值）；成对参数长度不一致或超过 MAX_TABLE_COUNT 时
+    显式报 400，不再静默截断。
+    """
     args = parser.parse_args()
+    for key in ('language', 'version'):
+        value = args.get(key)
+        if value is not None:
+            args[key] = str(value).strip()
     try:
         page = int(args.get('page') or 1)
     except (TypeError, ValueError):
@@ -85,25 +113,29 @@ def parse_limited(parser):
         args['page'] = max(1, min(page, MAX_PAGE))
     if 'per_page' in args:
         args['per_page'] = max(1, min(per_page, MAX_PER_PAGE))
-    langs = [x for x in (args.get('languages') or '').split(',') if x.strip()]
-    vers = [x for x in (args.get('versions') or '').split(',') if x.strip()]
+    langs = [x.strip() for x in (args.get('languages') or '').split(',') if x.strip()]
+    vers = [x.strip() for x in (args.get('versions') or '').split(',') if x.strip()]
     if langs and vers:
+        if len(langs) != len(vers):
+            raise DatasetError('languages and versions must have the same length', 400)
         # languages 与 versions 是平行数组，必须成对去重，不能分别去重（否则相同版本会被折叠、语言错位）
         pairs, seen = [], set()
         for lang_item, ver_item in zip(langs, vers):
-            lang_item, ver_item = lang_item.strip(), ver_item.strip()
             key = (lang_item, ver_item)
-            if not lang_item or not ver_item or key in seen:
+            if not lang_item or not ver_item:
+                raise DatasetError('empty language/version in languages/versions', 400)
+            if key in seen:
                 continue
             seen.add(key)
             pairs.append(key)
-            if len(pairs) >= MAX_TABLE_COUNT:
-                break
+        if len(pairs) > MAX_TABLE_COUNT:
+            raise DatasetError(
+                f'too many language/version pairs: {len(pairs)} (max {MAX_TABLE_COUNT})', 400)
         args['languages'] = ','.join(l for l, _ in pairs)
         args['versions'] = ','.join(v for _, v in pairs)
-    elif args.get('languages'):
+    elif langs:
         args['languages'] = ','.join(_dedupe_limited(langs))
-    elif args.get('versions'):
+    elif vers:
         args['versions'] = ','.join(_dedupe_limited(vers))
     return args
 
@@ -147,7 +179,8 @@ def _guard_get_params():
        languages/versions 必须等长 → 400；
     3) 校验令牌格式，并对照 versions 表校验 (language, version) 组合 → 400/404。
     """
-    if request.method != 'GET':
+    # HEAD 也会被 Flask 交给 GET handler；只校验 GET 会让 HEAD 绕过全部校验。
+    if request.method not in ('GET', 'HEAD'):
         return None
     # (0) 只处理已匹配的业务路由；404 路径/静态资源不查数据库
     if request.url_rule is None or request.endpoint == 'static':
@@ -155,21 +188,7 @@ def _guard_get_params():
     if not any(key in request.args for key in _BUSINESS_PARAM_KEYS):
         return None
 
-    data = request.args.get('data')
-    if data is not None and len(data.strip()) < MIN_DATA_LEN:
-        try:
-            page = int(request.args.get('page', 1))
-        except (TypeError, ValueError):
-            page = 1
-        try:
-            per_page = int(request.args.get('per_page', 10))
-        except (TypeError, ValueError):
-            per_page = 10
-        page = max(1, min(page, MAX_PAGE))
-        per_page = max(1, min(per_page, MAX_PER_PAGE))
-        return jsonify({'data': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0}}), 200
-
-    # (2) 空参数：出现即不得为空（此前空串会退化成 `_` / `_7_56` 表并 500）
+    # (1) 空参数：出现即不得为空（此前空串会退化成 `_` / `_7_56` 表并 500）
     for key in ('language', 'version'):
         if key in request.args and any(not (value or '').strip()
                                        for value in request.args.getlist(key)):
@@ -183,23 +202,39 @@ def _guard_get_params():
     # (3) 令牌格式
     for key, pattern in (('language', _LANG_RE), ('version', _VER_RE)):
         for value in request.args.getlist(key):
-            if not pattern.match(value.strip()):
+            if not pattern.fullmatch(value.strip()):
                 return jsonify({'message': f'invalid parameter: {key}'}), 400
     for key, pattern in (('languages', _LANG_RE), ('versions', _VER_RE)):
         raw = request.args.get(key)
         if raw is None:
             continue
         for token in raw.split(','):
-            if not pattern.match(token.strip()):
+            if not pattern.fullmatch(token.strip()):
                 return jsonify({'message': f'invalid parameter: {key}'}), 400
 
-    # (4) languages / versions 必须成对且等长（避免 zip 静默截断）
+    # (4) languages / versions 必须成对、等长；成对去重后再检查数量上限
     langs_raw = request.args.get('languages')
     vers_raw = request.args.get('versions')
     if (langs_raw is None) != (vers_raw is None):
         return jsonify({'message': 'languages and versions must be provided together'}), 400
-    if langs_raw is not None and len(langs_raw.split(',')) != len(vers_raw.split(',')):
-        return jsonify({'message': 'languages and versions must have the same length'}), 400
+    pairs = []
+    if langs_raw is not None:
+        lang_list = langs_raw.split(',')
+        ver_list = vers_raw.split(',')
+        if len(lang_list) != len(ver_list):
+            return jsonify({'message': 'languages and versions must have the same length'}), 400
+        seen = set()
+        for pair_lang, pair_ver in zip(lang_list, ver_list):
+            key = (pair_lang.strip(), pair_ver.strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            pairs.append(key)
+        if len(pairs) > MAX_TABLE_COUNT:
+            return jsonify({
+                'message': f'too many language/version pairs: {len(pairs)} '
+                           f'(max {MAX_TABLE_COUNT})'
+            }), 400
 
     if not _ensure_known_pairs():
         return jsonify({'message': 'metadata unavailable'}), 503
@@ -208,11 +243,24 @@ def _guard_get_params():
     ver = request.args.get('version')
     if lang and ver and (lang.strip(), ver.strip()) not in _KNOWN_DATASETS['pairs']:
         return jsonify({'message': 'dataset not found for the requested language/version'}), 404
-    if langs_raw and vers_raw:
-        for pair_lang, pair_ver in zip(langs_raw.split(','), vers_raw.split(',')):
-            pair_lang, pair_ver = pair_lang.strip(), pair_ver.strip()
-            if (pair_lang, pair_ver) not in _KNOWN_DATASETS['pairs']:
-                return jsonify({'message': 'dataset not found for the requested language/version'}), 404
+    for pair_lang, pair_ver in pairs:
+        if (pair_lang, pair_ver) not in _KNOWN_DATASETS['pairs']:
+            return jsonify({'message': 'dataset not found for the requested language/version'}), 404
+
+    # (5) 短 data 的短路必须放在参数校验之后：否则 data=x 会跳过版本合法性检查
+    data = request.args.get('data')
+    if data is not None and len(data.strip()) < MIN_DATA_LEN:
+        try:
+            page = int(request.args.get('page', 1))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            per_page = int(request.args.get('per_page', 10))
+        except (TypeError, ValueError):
+            per_page = 10
+        page = max(1, min(page, MAX_PAGE))
+        per_page = max(1, min(per_page, MAX_PER_PAGE))
+        return jsonify({'data': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0}}), 200
     return None
 
 
@@ -240,6 +288,8 @@ _DATA_MODEL_CACHE = {}
 
 
 def Data(table_name):
+    if not isinstance(table_name, str) or not _TABLE_RE.fullmatch(table_name):
+        raise DatasetError('invalid table name', 400)
     cached = _DATA_MODEL_CACHE.get(table_name)
     if cached is not None:
         return cached
@@ -262,8 +312,21 @@ class Versions(db.Model):
 
 
 def get_table_name(language, version):
-    version_replaced = version.replace('.', '_')
-    table_name = f"{language}_{version_replaced}"
+    """把 (language, version) 转成动态表名，并做最终白名单校验。
+
+    入口护栏是第一道防线；这里是第二道：即使某个请求路径绕过了护栏
+    （历史上 HEAD 就是如此），也绝不允许把用户输入直接拼进 SQL 标识符。
+    """
+    language = (language or '').strip()
+    version = (version or '').strip()
+    if not _LANG_RE.fullmatch(language) or not _VER_RE.fullmatch(version):
+        raise DatasetError('invalid language/version', 400)
+    table_name = f"{language}_{version.replace('.', '_')}"
+    pairs = _KNOWN_DATASETS.get('pairs') or set()
+    if pairs and (language, version) not in pairs:
+        raise DatasetError('dataset not found for the requested language/version', 404)
+    if not _TABLE_RE.fullmatch(table_name):
+        raise DatasetError('invalid table name', 400)
     return table_name
 def parse_query(query):
     # 解析查询字符串
@@ -1170,5 +1233,6 @@ api.add_resource(MultiLanguagesDataByPathAndId, '/multi_language_data_by_path_an
 api.add_resource(MultiLanguagesDataAroundName, '/multi_language_data_around_name')
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    # 生产走 gunicorn；手工启动时默认关闭 debug，避免 Werkzeug 调试器暴露。
+    app.run(debug=os.environ.get('FLASK_DEBUG', '0') == '1')
 
