@@ -511,28 +511,35 @@ def search_across_tables_paginated(data, lang_version_tables, page, per_page):
 # 本地/测试环境日志不存在时返回 None，watchdog 会跳过该项而不是误报。
 # ---------------------------------------------------------------------------
 _HEALTH_5XX_WINDOW = int(os.environ.get('FFXIV_5XX_WINDOW', '300'))
+_HEALTH_15M_WINDOW = 900
 _HEALTH_CACHE_SECONDS = 60
 _NGINX_ACCESS_LOG = os.environ.get(
     'FFXIV_NGINX_LOG', '/var/log/nginx/ffxivapis.access.log')
-_health_5xx_cache = {'at': 0.0, 'value': None}
+_health_stats_cache = {'at': 0.0, 'value': None}
 _NGINX_TIME_RE = re.compile(r'\[([^\]]+)\]')
 _NGINX_5XX_RE = re.compile(r'"\s+(5\d{2})\s+\d+')
 
 
-def _recent_5xx_count():
-    """返回最近 window 秒内 nginx access log 的 5xx 数量；读不到日志返回 None。"""
+def _recent_http_stats():
+    """返回最近 5 分钟/15 分钟的 5xx 与请求数；读不到日志时各项为 None。
+
+    5xx 告警的合理阈值需要「短窗口突发」和「长时间持续」两个视角：
+    - 5xx_5m 用于判断是否持续（连续多个检查窗口都有 5xx）；
+    - 5xx_15m / requests_15m 用于判断突发规模与占比。
+    """
     now = time.time()
-    if now - _health_5xx_cache['at'] < _HEALTH_CACHE_SECONDS:
-        return _health_5xx_cache['value']
-    count = None
+    if now - _health_stats_cache['at'] < _HEALTH_CACHE_SECONDS:
+        return _health_stats_cache['value']
+    stats = {'5xx_5m': None, '5xx_15m': None, 'requests_15m': None}
     try:
         with open(_NGINX_ACCESS_LOG, 'rb') as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - 512 * 1024))
             raw = fh.read()
-        cutoff = now - _HEALTH_5XX_WINDOW
-        count = 0
+        cutoff_15m = now - _HEALTH_15M_WINDOW
+        cutoff_5m = now - _HEALTH_5XX_WINDOW
+        count_5m = count_15m = requests_15m = 0
         for line in raw.decode('utf-8', 'replace').splitlines():
             m = _NGINX_TIME_RE.search(line)
             if not m:
@@ -542,15 +549,28 @@ def _recent_5xx_count():
                     m.group(1), '%d/%b/%Y:%H:%M:%S %z').timestamp()
             except ValueError:
                 continue
-            if ts < cutoff:
+            if ts < cutoff_15m:
                 continue
+            requests_15m += 1
             if _NGINX_5XX_RE.search(line):
-                count += 1
+                count_15m += 1
+                if ts >= cutoff_5m:
+                    count_5m += 1
+        stats = {
+            '5xx_5m': count_5m,
+            '5xx_15m': count_15m,
+            'requests_15m': requests_15m,
+        }
     except OSError:
-        count = None
-    _health_5xx_cache['at'] = now
-    _health_5xx_cache['value'] = count
-    return count
+        pass
+    _health_stats_cache['at'] = now
+    _health_stats_cache['value'] = stats
+    return stats
+
+
+def _recent_5xx_count():
+    """兼容旧调用：返回最近 5 分钟 5xx 数（日志不可读时为 None）。"""
+    return _recent_http_stats().get('5xx_5m')
 
 
 @app.route('/robots.txt')
@@ -571,13 +591,16 @@ def healthz():
             db.session.rollback()
         except Exception:
             pass
-    recent_5xx = _recent_5xx_count()
-    healthy = db_ok and recent_5xx in (None, 0)
+    stats = _recent_http_stats()
     payload = {
-        'status': 'ok' if healthy else 'degraded',
+        'status': 'ok' if db_ok else 'degraded',
         'db': 'ok' if db_ok else 'error',
-        'recent_5xx': recent_5xx,
+        'recent_5xx': stats.get('5xx_5m'),
+        '5xx_5m': stats.get('5xx_5m'),
+        '5xx_15m': stats.get('5xx_15m'),
+        'requests_15m': stats.get('requests_15m'),
         'window_seconds': _HEALTH_5XX_WINDOW,
+        'window_15m_seconds': _HEALTH_15M_WINDOW,
         'ts': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
     }
     resp = jsonify(payload)

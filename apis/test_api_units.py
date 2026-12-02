@@ -221,7 +221,7 @@ def test_robots_txt(app_module):
 
 def test_healthz_ok(app_module, monkeypatch):
     monkeypatch.setattr(app_module, "db", _HealthDB())
-    monkeypatch.setattr(app_module, "_recent_5xx_count", lambda: 0)
+    monkeypatch.setattr(app_module, "_recent_http_stats", lambda: {"5xx_5m": 0, "5xx_15m": 0, "requests_15m": 10})
     resp = app_module.app.test_client().get("/healthz")
     assert resp.status_code == 200
     payload = resp.get_json()
@@ -232,7 +232,7 @@ def test_healthz_ok(app_module, monkeypatch):
 
 def test_healthz_db_error(app_module, monkeypatch):
     monkeypatch.setattr(app_module, "db", _HealthDBError())
-    monkeypatch.setattr(app_module, "_recent_5xx_count", lambda: 0)
+    monkeypatch.setattr(app_module, "_recent_http_stats", lambda: {"5xx_5m": 0, "5xx_15m": 0, "requests_15m": 10})
     resp = app_module.app.test_client().get("/healthz")
     assert resp.status_code == 503
     payload = resp.get_json()
@@ -240,14 +240,17 @@ def test_healthz_db_error(app_module, monkeypatch):
     assert payload["status"] == "degraded"
 
 
-def test_healthz_degraded_on_5xx(app_module, monkeypatch):
+def test_healthz_reports_5xx_without_failing(app_module, monkeypatch):
+    # 单个 5xx 不应让 /healthz 变成失败状态；是否告警由 watchdog 的阈值决定。
     monkeypatch.setattr(app_module, "db", _HealthDB())
-    monkeypatch.setattr(app_module, "_recent_5xx_count", lambda: 3)
+    monkeypatch.setattr(app_module, "_recent_http_stats", lambda: {
+        "5xx_5m": 1, "5xx_15m": 1, "requests_15m": 10})
     resp = app_module.app.test_client().get("/healthz")
     assert resp.status_code == 200
     payload = resp.get_json()
-    assert payload["status"] == "degraded"
-    assert payload["recent_5xx"] == 3
+    assert payload["status"] == "ok"
+    assert payload["recent_5xx"] == 1
+    assert payload["5xx_15m"] == 1
 
 
 def test_recent_5xx_count_parses_log(app_module, monkeypatch, tmp_path):
@@ -259,9 +262,11 @@ def test_recent_5xx_count_parses_log(app_module, monkeypatch, tmp_path):
         encoding="utf-8",
     )
     monkeypatch.setattr(app_module, "_NGINX_ACCESS_LOG", str(log))
-    monkeypatch.setattr(app_module, "_HEALTH_5XX_WINDOW", 10 ** 9)
-    monkeypatch.setattr(app_module, "_health_5xx_cache", {"at": 0.0, "value": None})
-    assert app_module._recent_5xx_count() == 2
+    monkeypatch.setattr(app_module, "_HEALTH_15M_WINDOW", 10 ** 9)
+    monkeypatch.setattr(app_module, "_health_stats_cache", {"at": 0.0, "value": None})
+    stats = app_module._recent_http_stats()
+    assert stats["5xx_15m"] == 2
+    assert stats["requests_15m"] == 3
 
 
 def test_recent_5xx_count_window_filters_old(app_module, monkeypatch, tmp_path):
@@ -271,15 +276,17 @@ def test_recent_5xx_count_window_filters_old(app_module, monkeypatch, tmp_path):
         encoding="utf-8",
     )
     monkeypatch.setattr(app_module, "_NGINX_ACCESS_LOG", str(log))
-    monkeypatch.setattr(app_module, "_HEALTH_5XX_WINDOW", 60)
-    monkeypatch.setattr(app_module, "_health_5xx_cache", {"at": 0.0, "value": None})
-    assert app_module._recent_5xx_count() == 0
+    monkeypatch.setattr(app_module, "_health_stats_cache", {"at": 0.0, "value": None})
+    stats = app_module._recent_http_stats()
+    assert stats["5xx_15m"] == 0
+    assert stats["requests_15m"] == 0
 
 
 def test_recent_5xx_count_missing_log_returns_none(app_module, monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "_NGINX_ACCESS_LOG", str(tmp_path / "missing.log"))
-    monkeypatch.setattr(app_module, "_health_5xx_cache", {"at": 0.0, "value": None})
-    assert app_module._recent_5xx_count() is None
+    monkeypatch.setattr(app_module, "_health_stats_cache", {"at": 0.0, "value": None})
+    stats = app_module._recent_http_stats()
+    assert stats["5xx_5m"] is None and stats["5xx_15m"] is None
 
 
 @pytest.mark.parametrize("lang", ["cn%20", "%20cn", "cn%09"])
