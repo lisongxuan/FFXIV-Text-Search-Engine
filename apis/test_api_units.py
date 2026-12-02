@@ -186,6 +186,102 @@ def test_get_invalid_pair_via_client(guard_env):
     assert resp.status_code == 404
 
 
+# ---------------------------------------------------------------------------
+# 运维端点：/robots.txt 与 /healthz
+# ---------------------------------------------------------------------------
+class _HealthDB:
+    class session:
+        @staticmethod
+        def execute(*args, **kwargs):
+            return None
+
+        @staticmethod
+        def rollback():
+            pass
+
+
+class _HealthDBError(_HealthDB):
+    class session:
+        @staticmethod
+        def execute(*args, **kwargs):
+            raise RuntimeError("db down")
+
+        @staticmethod
+        def rollback():
+            pass
+
+
+def test_robots_txt(app_module):
+    client = app_module.app.test_client()
+    resp = client.get("/robots.txt")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/plain"
+    assert b"Disallow: /" in resp.data
+
+
+def test_healthz_ok(app_module, monkeypatch):
+    monkeypatch.setattr(app_module, "db", _HealthDB())
+    monkeypatch.setattr(app_module, "_recent_5xx_count", lambda: 0)
+    resp = app_module.app.test_client().get("/healthz")
+    assert resp.status_code == 200
+    payload = resp.get_json()
+    assert payload["status"] == "ok"
+    assert payload["db"] == "ok"
+    assert payload["recent_5xx"] == 0
+
+
+def test_healthz_db_error(app_module, monkeypatch):
+    monkeypatch.setattr(app_module, "db", _HealthDBError())
+    monkeypatch.setattr(app_module, "_recent_5xx_count", lambda: 0)
+    resp = app_module.app.test_client().get("/healthz")
+    assert resp.status_code == 503
+    payload = resp.get_json()
+    assert payload["db"] == "error"
+    assert payload["status"] == "degraded"
+
+
+def test_healthz_degraded_on_5xx(app_module, monkeypatch):
+    monkeypatch.setattr(app_module, "db", _HealthDB())
+    monkeypatch.setattr(app_module, "_recent_5xx_count", lambda: 3)
+    resp = app_module.app.test_client().get("/healthz")
+    assert resp.status_code == 200
+    payload = resp.get_json()
+    assert payload["status"] == "degraded"
+    assert payload["recent_5xx"] == 3
+
+
+def test_recent_5xx_count_parses_log(app_module, monkeypatch, tmp_path):
+    log = tmp_path / "access.log"
+    log.write_text(
+        '1.2.3.4 [02/Dec/2026:22:00:00 +0800] "GET /a HTTP/2.0" 500 1 rt=0.1\n'
+        '1.2.3.4 [02/Dec/2026:22:00:01 +0800] "GET /b HTTP/2.0" 200 1 rt=0.1\n'
+        '1.2.3.4 [02/Dec/2026:22:00:02 +0800] "GET /c HTTP/2.0" 502 1 rt=0.1\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(app_module, "_NGINX_ACCESS_LOG", str(log))
+    monkeypatch.setattr(app_module, "_HEALTH_5XX_WINDOW", 10 ** 9)
+    monkeypatch.setattr(app_module, "_health_5xx_cache", {"at": 0.0, "value": None})
+    assert app_module._recent_5xx_count() == 2
+
+
+def test_recent_5xx_count_window_filters_old(app_module, monkeypatch, tmp_path):
+    log = tmp_path / "access.log"
+    log.write_text(
+        '1.2.3.4 [01/Jan/2020:00:00:00 +0800] "GET /old HTTP/2.0" 500 1 rt=0.1\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(app_module, "_NGINX_ACCESS_LOG", str(log))
+    monkeypatch.setattr(app_module, "_HEALTH_5XX_WINDOW", 60)
+    monkeypatch.setattr(app_module, "_health_5xx_cache", {"at": 0.0, "value": None})
+    assert app_module._recent_5xx_count() == 0
+
+
+def test_recent_5xx_count_missing_log_returns_none(app_module, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "_NGINX_ACCESS_LOG", str(tmp_path / "missing.log"))
+    monkeypatch.setattr(app_module, "_health_5xx_cache", {"at": 0.0, "value": None})
+    assert app_module._recent_5xx_count() is None
+
+
 @pytest.mark.parametrize("lang", ["cn%20", "%20cn", "cn%09"])
 def test_padded_single_language_is_normalized(guard_env, lang):
     """单值前后空白应被规范化（而不是通过校验后拿原始值拼表名导致 500）。"""

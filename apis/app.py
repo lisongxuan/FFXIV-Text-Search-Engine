@@ -503,6 +503,88 @@ def search_across_tables_paginated(data, lang_version_tables, page, per_page):
     return _search_across_tables(data, lang_version_tables, page, per_page, mode='natural')
 
 
+# ---------------------------------------------------------------------------
+# 运维端点：/robots.txt 与 /healthz（2026-12-02）
+#
+# /healthz 供 NAS 侧 watchdog 轮询：应用存活 + DB 连通 + 最近 5 分钟 nginx 5xx 数。
+# 5xx 数从 nginx 的 ffxivapis.access.log 读取（生产 app 以 root 运行）；
+# 本地/测试环境日志不存在时返回 None，watchdog 会跳过该项而不是误报。
+# ---------------------------------------------------------------------------
+_HEALTH_5XX_WINDOW = int(os.environ.get('FFXIV_5XX_WINDOW', '300'))
+_HEALTH_CACHE_SECONDS = 60
+_NGINX_ACCESS_LOG = os.environ.get(
+    'FFXIV_NGINX_LOG', '/var/log/nginx/ffxivapis.access.log')
+_health_5xx_cache = {'at': 0.0, 'value': None}
+_NGINX_TIME_RE = re.compile(r'\[([^\]]+)\]')
+_NGINX_5XX_RE = re.compile(r'"\s+(5\d{2})\s+\d+')
+
+
+def _recent_5xx_count():
+    """返回最近 window 秒内 nginx access log 的 5xx 数量；读不到日志返回 None。"""
+    now = time.time()
+    if now - _health_5xx_cache['at'] < _HEALTH_CACHE_SECONDS:
+        return _health_5xx_cache['value']
+    count = None
+    try:
+        with open(_NGINX_ACCESS_LOG, 'rb') as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 512 * 1024))
+            raw = fh.read()
+        cutoff = now - _HEALTH_5XX_WINDOW
+        count = 0
+        for line in raw.decode('utf-8', 'replace').splitlines():
+            m = _NGINX_TIME_RE.search(line)
+            if not m:
+                continue
+            try:
+                ts = datetime.datetime.strptime(
+                    m.group(1), '%d/%b/%Y:%H:%M:%S %z').timestamp()
+            except ValueError:
+                continue
+            if ts < cutoff:
+                continue
+            if _NGINX_5XX_RE.search(line):
+                count += 1
+    except OSError:
+        count = None
+    _health_5xx_cache['at'] = now
+    _health_5xx_cache['value'] = count
+    return count
+
+
+@app.route('/robots.txt')
+def robots_txt():
+    resp = app.response_class("User-agent: *\nDisallow: /\n", mimetype='text/plain')
+    resp.headers['Cache-Control'] = 'public, max-age=86400'
+    return resp
+
+
+@app.route('/healthz')
+def healthz():
+    db_ok = True
+    try:
+        db.session.execute(text('SELECT 1'))
+    except Exception:
+        db_ok = False
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+    recent_5xx = _recent_5xx_count()
+    healthy = db_ok and recent_5xx in (None, 0)
+    payload = {
+        'status': 'ok' if healthy else 'degraded',
+        'db': 'ok' if db_ok else 'error',
+        'recent_5xx': recent_5xx,
+        'window_seconds': _HEALTH_5XX_WINDOW,
+        'ts': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    resp = jsonify(payload)
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp, (200 if db_ok else 503)
+
+
 
 
 class AllVersions(Resource):
