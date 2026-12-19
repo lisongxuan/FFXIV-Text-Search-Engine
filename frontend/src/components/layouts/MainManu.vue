@@ -14,7 +14,7 @@
         <el-menu-item index="3-1" @click="selectLanguage('zh')">中文</el-menu-item>
         <el-menu-item index="3-2" @click="selectLanguage('en')">English</el-menu-item>
     </el-sub-menu>
-      <el-menu-item h="full"  @click="dialogFormVisible = true">
+      <el-menu-item index="setting" h="full"  @click="dialogFormVisible = true">
         <button
           class="border-none w-full bg-transparent cursor-pointer"
           style="height: var(--ep-menu-item-height)"
@@ -22,7 +22,7 @@
           <i inline-flex i="ep-setting" />
         </button>
       </el-menu-item>
-      <el-menu-item h="full" @click="toggleDark()">
+      <el-menu-item index="theme" h="full" @click="toggleDark()">
         <button
           class="border-none w-full bg-transparent cursor-pointer"
           style="height: var(--ep-menu-item-height)"

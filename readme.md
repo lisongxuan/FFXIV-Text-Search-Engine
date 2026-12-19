@@ -1,3 +1,15 @@
+# FFXIV 2.0 本地候选版
+
+> 本地 2.0 分支候选版归档说明；下方为原 1.x 文档，保留原文。
+
+- **入口**：`#/` 为面向玩家的「艾欧泽亚剧情志」剧情检索首页（台词/任务名/关键词 + 角色/章节筛选、本地剧情目录）；`#/compare` 保留旧版多语/版本对照搜索，`#/log` 保留更新日志；`#/story/<qid>[/<beat>[/<release>]]` 为阅读器深链；点开命中即可在剧情阅读器中定位原句并按需对照日/英译文。
+- **运行依赖**：前端生产构建产物 + `${BASE}story/` 静态剧情/译文包 + 同源 `GET /api/story/search` 检索服务（默认 `/api/story/search`，可在构建期用 `VITE_STORY_API` 覆盖）；旧对照页仍依赖 `VITE_BACKEND_URL` 指向的旧版搜索后端。
+- **数据与发布根**：按 [docs/2.0.md](docs/2.0.md) 用 `scripts/story_release.py` 构建发布根，其 `story/` 与 `index/` 分别作为静态包与稳定索引视图；验收态示例为 `/tmp/ffxiv-v2-release`，生产请以真实来源版本新建干净发布根，勿复用验收测试版本。
+- **文档**：[docs/2.0.md](docs/2.0.md)（发布/接入/预览/升级回滚总入口）、[docs/story-search.md](docs/story-search.md)（检索服务与索引）、[docs/story-import.md](docs/story-import.md)（剧情导出与译文）、[docs/search-import.md](docs/search-import.md)（旧版搜索版本导入）。
+- **状态**：本地 2.0 候选版；未推送、未合并、未部署线上。
+
+---
+
 # 介绍
 
 ## 最终幻想14文本搜索器

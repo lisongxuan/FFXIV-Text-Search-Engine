@@ -29,7 +29,7 @@ const { t ,locale} = useI18n();
 const selected = inject<Ref<string>>('headerSelected', ref('include'))
 const dialogFormVisible = inject<Ref<Boolean>>('dialogFormVisible', ref(false))
 const handleSelect = (key: string, keyPath: string[]) => {
-  selected.value = keyw
+  selected.value = key
 }
 const copyToClipboard = (text: string) => {
   navigator.clipboard.writeText(text).then(() => {
