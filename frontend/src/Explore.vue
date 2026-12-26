@@ -20,6 +20,7 @@ import {
   type StoryCatalogQuest,
 } from './storyBridge'
 import CharacterBrowser from './CharacterBrowser.vue'
+import ProgressManager from './ProgressManager.vue'
 import { useProgress } from './progress'
 
 /* ==========================================================================
@@ -27,6 +28,7 @@ import { useProgress } from './progress'
  *  - No props. Emits:
  *      compare                      -> open the old search / comparison page
  *      read { questId, beat?, linkRelease? } -> parent opens StoryReader
+ *      （角色档案的出场跳读由 handleCharacterRead 校验/补 linkRelease 后转发）
  *  - Search API: GET /api/story/search?q=&speaker=&chapter=&page=
  *      q or speaker required; page is 1-based, 20 items per page.
  *      Response: { release, version, total, page, items:[{questId, questName,
@@ -460,6 +462,8 @@ const resultsRef = ref<HTMLElement | null>(null)
 const qInputEl = ref<HTMLInputElement | null>(null)
 const characterBrowserOpen = ref(false)
 const characterEntryRef = ref<HTMLButtonElement | null>(null)
+const progressManagerOpen = ref(false)
+const progressManagerEntryRef = ref<HTMLButtonElement | null>(null)
 
 const hasActiveQuery = computed(() => active.value.q !== '' || active.value.speaker !== '')
 const hasFormInput = computed(
@@ -828,6 +832,14 @@ function clearSearchState(): void {
   error.value = null
 }
 
+/**
+ * 限定模式响应在落地前被校验拒绝：清空旧结果并提示范围错误（不自动重载、不回退 GET）。
+ */
+function rejectLimitedSearchScope(detail: string): void {
+  clearSearchState()
+  error.value = { title: '已完成范围无效', detail, kind: 'progress' }
+}
+
 interface RunSearchOptions {
   scroll?: boolean
   scrollAfterLoad?: boolean
@@ -869,6 +881,9 @@ async function runSearch(
   }
 
   try {
+    // 记录本次请求是否为限定 POST 以及发起时的范围签名；响应落地前要重新核对。
+    const requestLimited = completedOnly.value
+    const requestScopeSignature = progressScopeSignature.value
     const requestSpec = buildSearchRequest(query)
     const response = await fetch(requestSpec.url, {
       ...requestSpec.init,
@@ -898,6 +913,36 @@ async function runSearch(
     if (seq !== searchSeq) return
     const parsed = validateResponse(payload)
     if (!parsed) throw new SearchRequestError(0, 'invalid payload', 'invalid_payload')
+
+    // 限定模式 200 响应落地前重新校验：当前范围仍 ready、manifest/bound 未变、
+    // 响应 release 与当前绑定/目录一致，且返回的每个 questId 都在允许范围内。
+    // 旧 release 或越界 questId 一律拒绝整包响应，绝不显示旧内容、绝不回退 GET。
+    if (requestLimited) {
+      if (!completedOnly.value) return
+      if (!progressScopeReady.value) {
+        rejectLimitedSearchScope('当前已完成范围未就绪；请重新载入目录后再试，或退出只看已完成。')
+        return
+      }
+      if (progressScopeSignature.value !== requestScopeSignature) return
+      if (
+        parsed.release !== manifestRelease.value ||
+        parsed.release !== boundProgressRelease.value
+      ) {
+        rejectLimitedSearchScope(
+          '检索结果版本与当前剧情目录不一致；请重新载入目录后再试，或退出只看已完成。',
+        )
+        return
+      }
+      if (parsed.items.some((item) => !progress.allows(item.questId))) {
+        rejectLimitedSearchScope(
+          '检索结果包含当前已完成范围之外的任务；请重新载入目录后再试，或退出只看已完成。',
+        )
+        return
+      }
+    } else if (completedOnly.value) {
+      // 普通 GET 在途期间切到限定：旧响应不落地，由 scope watcher 的 POST 查询接管。
+      return
+    }
 
     staleAutoReloaded = false
     error.value = null
@@ -1090,12 +1135,68 @@ function submitSearch(): void {
 }
 
 function openCharacterBrowser(): void {
+  if (progressManagerOpen.value) progressManagerOpen.value = false
   characterBrowserOpen.value = true
 }
 
 function closeCharacterBrowser(): void {
   characterBrowserOpen.value = false
   void nextTick(() => characterEntryRef.value?.focus({ preventScroll: true }))
+}
+
+function openProgressManager(): void {
+  if (characterBrowserOpen.value) characterBrowserOpen.value = false
+  progressManagerOpen.value = true
+}
+
+function closeProgressManager(): void {
+  if (!progressManagerOpen.value) return
+  progressManagerOpen.value = false
+  void nextTick(() => progressManagerEntryRef.value?.focus({ preventScroll: true }))
+}
+
+/**
+ * 角色出场列表的精确跳读（由 CharacterBrowser 的 `read` 事件触发）：
+ *  - 校验 questId/beat 安全整数；
+ *  - linkRelease 必须是“来源版本”且只原样透传：绝不把缺失/旧/非法来源版本替换成当前 release；
+ *  - 普通模式：来源版本安全时连同 beat 原样交给 Reader（旧版本由 Reader 给出不一致提示、不误标行号）；
+ *    来源版本缺失/非法时丢弃 beat，仅打开任务，避免把未知版本的行号当成当前版本；
+ *  - 限制模式：必须 scope ready 且任务已完成；带 beat 跳读还要求来源版本安全且严格等于当前绑定/
+ *    目录 release，否则整次跳读拒绝（不关弹层、不 emit）。
+ */
+function handleCharacterRead(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return
+  const data = payload as Record<string, unknown>
+  const questId = typeof data.questId === 'number' ? toSafePositiveInt(data.questId) : null
+  if (questId === null) return
+  let beat: number | undefined
+  if (data.beat !== undefined && data.beat !== null) {
+    const parsedBeat = typeof data.beat === 'number' ? data.beat : Number(data.beat)
+    if (!Number.isSafeInteger(parsedBeat) || parsedBeat < 0) return
+    beat = parsedBeat
+  }
+  if (completedOnly.value) {
+    if (!progressScopeReady.value || !progress.allows(questId)) return
+  }
+  const sourceRelease = safeRelease(data.linkRelease)
+  if (completedOnly.value && beat !== undefined) {
+    // 限定模式禁止跨版本行号：来源版本缺失/非法或与当前绑定/目录版本不一致时拒绝整次跳读。
+    if (
+      !sourceRelease ||
+      sourceRelease !== manifestRelease.value ||
+      sourceRelease !== boundProgressRelease.value
+    ) {
+      return
+    }
+  }
+  const request: StoryReadRequest = { questId }
+  if (beat !== undefined && sourceRelease) {
+    // 原样保留安全来源版本（即使旧于当前 manifest），由 Reader 校验版本并提示；绝不补当前 release。
+    request.beat = beat
+    request.linkRelease = sourceRelease
+  }
+  characterBrowserOpen.value = false
+  emit('read', request)
 }
 
 function filterByCharacter(rawName: string): void {
@@ -1498,6 +1599,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   if (characterBrowserOpen.value) characterBrowserOpen.value = false
+  if (progressManagerOpen.value) progressManagerOpen.value = false
 })
 
 onBeforeUnmount(() => {
@@ -1652,6 +1754,17 @@ onBeforeUnmount(() => {
               <span class="ex-progress-switch" aria-hidden="true"><span class="ex-progress-dot"></span></span>
               <span>只看已完成</span>
             </button>
+            <button
+              ref="progressManagerEntryRef"
+              type="button"
+              class="ex-progress-manager"
+              data-testid="progress-manager-open"
+              aria-haspopup="dialog"
+              aria-controls="progress-manager-dialog"
+              @click="openProgressManager"
+            >
+              管理进度
+            </button>
             <template v-if="completedOnly">
               <span class="ex-progress-meta" data-testid="progress-meta" role="status">{{ progressMetaText }}</span>
               <span class="ex-progress-hint">仅显示已完成的剧情、角色与关注 · 点击“已完成”可撤销</span>
@@ -1701,6 +1814,7 @@ onBeforeUnmount(() => {
         v-if="hasActiveQuery"
         ref="resultsRef"
         class="ex-results"
+        :data-release="resultRelease"
         aria-labelledby="ex-results-title"
         :aria-busy="loading"
       >
@@ -2224,6 +2338,12 @@ onBeforeUnmount(() => {
       :active-speaker="active.speaker"
       @close="closeCharacterBrowser"
       @select="filterByCharacter"
+      @read="handleCharacterRead"
+    />
+
+    <ProgressManager
+      v-if="progressManagerOpen"
+      @close="closeProgressManager"
     />
 
     <footer class="ex-footer">
@@ -2837,6 +2957,29 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   cursor: pointer;
   transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.ex-progress-manager {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--ex-line-soft);
+  border-radius: 9px;
+  background: rgba(13, 19, 28, 0.62);
+  color: var(--ex-text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.ex-progress-manager:hover,
+.ex-progress-manager:focus-visible {
+  border-color: rgba(216, 184, 122, 0.65);
+  background: rgba(216, 184, 122, 0.12);
+  color: var(--ex-gold-strong);
 }
 
 .ex-progress-exit:hover {
@@ -3982,6 +4125,7 @@ onBeforeUnmount(() => {
   }
 
   .ex-progress-toggle,
+  .ex-progress-manager,
   .ex-progress-exit {
     min-height: 44px;
   }

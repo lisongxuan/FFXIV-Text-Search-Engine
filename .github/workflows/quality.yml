@@ -1,0 +1,77 @@
+name: Quality
+
+# 仅做离线质量门禁：类型检查、临时目录构建、合成数据 Python 回归。
+# 不部署、不使用密钥、不读取生产配置或游戏数据、不连接数据库或线上服务。
+on:
+  pull_request:
+  push:
+    branches:
+      - "2.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: 离线质量检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出代码（不保留凭据）
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: 前端类型检查
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: 前端临时构建（输出到 runner 临时目录）
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frontend-dist"
+          rm -rf "$out"
+          npm run build -- --outDir "$out" --emptyOutDir
+          test -f "$out/index.html"
+          test -f "$out/log.html"
+          test -d "$out/assets"
+          echo "临时构建产物：$out"
+          du -sh "$out"
+
+      - name: 安装 Python 依赖
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r apis/requirements-dev.txt
+          python -m pip check
+
+      - name: 剧情组件合成数据回归
+        run: |
+          set -euo pipefail
+          PYTHONPATH=scripts python -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: 检索与旧接口合成数据回归
+        run: |
+          set -euo pipefail
+          python -m unittest apis/test_story_search.py -v
+          python -m pytest apis/test_api_units.py -q

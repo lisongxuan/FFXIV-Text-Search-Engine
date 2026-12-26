@@ -7,6 +7,8 @@
  *  - 只展示角色名与台词/任务统计，不加载或展示剧情正文、任务名（避免未经请求的剧透）
  *  - 关注常看角色到本机 localStorage['ffxiv.characters.v1']，可离线快速访问
  *  - 点选角色 emit('select', name)，由父级 Explore 写入 speaker 条件并检索
+ *  - 每行附「按任务」入口进入独立 AppearanceList.vue，按任务翻阅并精确跳读；
+ *    跳读通过 emit('read', {questId, beat, linkRelease}) 交给 Explore/App
  *  - 本组件只读公开 API，不直接修改 URL / 不写搜索状态
  */
 import {
@@ -18,22 +20,24 @@ import {
   ref,
   watch,
 } from 'vue'
-import { STORY_RELEASE_RE, ensureStoryCatalog, storyStore } from './storyBridge'
-import { useProgress } from './progress'
-
-interface CharacterItem {
-  name: string
-  lines: number
-  quests: number
-}
-
-interface CharactersResponse {
-  release: string
-  version: string
-  total: number
-  page: number
-  items: CharacterItem[]
-}
+import AppearanceList from './AppearanceList.vue'
+import {
+  CHARACTER_PAGE_SIZE,
+  CharacterApiError,
+  buildCharactersRequest,
+  deriveAppearancesEndpoint,
+  isInvalidProgressError,
+  isRecord,
+  isStaleReleaseError,
+  readCharacterApiError,
+  safeReleaseToken,
+  toNonNegativeInt,
+  toPositiveInt,
+  useCharacterProgressScope,
+  validateCharactersResponse,
+  type CharacterItem,
+} from './characterApi'
+import { ensureStoryCatalog, storyStore } from './storyBridge'
 
 interface FullFavoriteRecord {
   name: string
@@ -69,12 +73,13 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'select', name: string): void
+  (e: 'read', payload: { questId: number; beat?: number; linkRelease?: string }): void
 }>()
 
 const FAVORITES_KEY = 'ffxiv.characters.v1'
 const FAVORITES_VERSION = 1
 const MAX_FAVORITES = 50
-const PAGE_SIZE = 20
+const PAGE_SIZE = CHARACTER_PAGE_SIZE
 const MAX_NAME_LEN = 100
 const DEBOUNCE_MS = 250
 const REQUEST_TIMEOUT_MS = 15_000
@@ -92,31 +97,19 @@ const version = ref('')
 const loading = ref(true)
 const error = ref<{ title: string; detail: string; kind?: 'normal' | 'progress' } | null>(null)
 const favorites = ref<FavoriteRecord[]>([])
+const appearanceTarget = ref('')
 
-const progress = useProgress()
-const completedOnly = progress.enabled
-const completedIds = progress.ids
-const progressRelease = progress.release
-const completedIdsKey = computed(() => completedIds.value.join(','))
-function safeReleaseToken(value: unknown): string {
-  return typeof value === 'string' && STORY_RELEASE_RE.test(value.trim()) ? value.trim() : ''
-}
-const boundRelease = computed(() => safeReleaseToken(progressRelease.value))
-const manifestRelease = computed(() => safeReleaseToken(storyStore.manifest?.release))
-const progressScopeReady = computed(
-  () =>
-    storyStore.status === 'ready' &&
-    Boolean(manifestRelease.value) &&
-    boundRelease.value === manifestRelease.value,
-)
-const progressBlocked = computed(() => completedOnly.value && !progressScopeReady.value)
-const scopeSignature = computed(() => {
-  if (!completedOnly.value) return 'off'
-  if (!progressScopeReady.value) {
-    return `blocked:${storyStore.status}:${boundRelease.value}:${manifestRelease.value}`
-  }
-  return `ready:${manifestRelease.value}:${completedIdsKey.value}`
-})
+const {
+  progress,
+  completedOnly,
+  completedIds,
+  boundRelease,
+  manifestRelease,
+  progressScopeReady,
+  progressBlocked,
+  scopeSignature,
+} = useCharacterProgressScope()
+const appearancesEndpoint = computed(() => deriveAppearancesEndpoint(props.endpoint))
 
 let requestSeq = 0
 let abortController: AbortController | null = null
@@ -128,20 +121,6 @@ let staleAutoReloaded = false
 /* ==========================================================================
  * Pure helpers
  * ========================================================================== */
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function toNonNegativeInt(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return null
-  return value
-}
-
-function toPositiveInt(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) return null
-  return value
-}
 
 function foldName(value: string): string {
   return String(value || '')
@@ -426,106 +405,24 @@ function isActive(name: string): boolean {
  * Fetch / validation (race-safe, aborts stale requests)
  * ========================================================================== */
 
-class CharactersRequestError extends Error {
-  status: number
-  code: string
-  constructor(status: number, message: string, code = '') {
-    super(message)
-    this.name = 'CharactersRequestError'
-    this.status = status
-    this.code = code
-  }
-}
-
-function buildCharactersUrl(query: string, targetPage: number): string {
-  const params = new URLSearchParams()
-  if (query) params.set('name', query)
-  params.set('page', String(targetPage))
-  if (
-    props.chapter !== null &&
-    Number.isSafeInteger(props.chapter) &&
-    props.chapter > 0
-  ) {
-    params.set('chapter', String(props.chapter))
-  }
-  const separator = props.endpoint.includes('?') ? '&' : '?'
-  return `${props.endpoint}${separator}${params.toString()}`
-}
-
-interface CharactersRequestSpec {
-  url: string
-  init: RequestInit
-}
-
-/**
- * 普通模式保持 GET；限制模式保留同一 URL 查询参数，改为 POST JSON
- * `{release, questIds}`（空数组也 POST，严禁回退 GET 全库）。
- */
-function buildCharactersRequest(query: string, targetPage: number): CharactersRequestSpec {
-  const url = buildCharactersUrl(query, targetPage)
-  if (completedOnly.value) {
-    return {
-      url,
-      init: {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        cache: 'no-store',
-        body: JSON.stringify({
-          release: boundRelease.value,
-          questIds: [...completedIds.value].sort((a, b) => a - b),
-        }),
-      },
-    }
-  }
-  return {
-    url,
-    init: {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      cache: 'no-store',
-    },
-  }
-}
-
-function validateResponse(raw: unknown): CharactersResponse | null {
-  if (!isRecord(raw)) return null
-  const safeRelease =
-    typeof raw.release === 'string' && STORY_RELEASE_RE.test(raw.release.trim())
-      ? raw.release.trim()
-      : ''
-  if (!safeRelease) return null
-  const safeVersion = typeof raw.version === 'string' ? raw.version.trim() : ''
-  const safeTotal = toNonNegativeInt(raw.total)
-  const safePage = toPositiveInt(raw.page)
-  if (safeTotal === null || safePage === null || !Array.isArray(raw.items)) return null
-  const parsedItems: CharacterItem[] = []
-  for (const rawItem of raw.items) {
-    if (!isRecord(rawItem)) continue
-    const name = typeof rawItem.name === 'string' ? rawItem.name.trim() : ''
-    if (!name) continue
-    const lines = toNonNegativeInt(rawItem.lines)
-    const quests = toNonNegativeInt(rawItem.quests)
-    if (lines === null || quests === null) continue
-    parsedItems.push({ name, lines, quests })
-  }
-  return {
-    release: safeRelease,
-    version: safeVersion,
-    total: safeTotal,
-    page: safePage,
-    items: parsedItems,
-  }
-}
-
 function invalidatePending(): void {
   requestSeq += 1
   if (abortController) {
     abortController.abort()
     abortController = null
   }
+}
+
+/**
+ * 限定模式响应落地前被校验拒绝：清空旧行/统计并提示范围错误（不自动重载、不回退 GET）。
+ */
+function rejectLimitedCharacterScope(detail: string): void {
+  items.value = []
+  total.value = 0
+  release.value = ''
+  version.value = ''
+  loading.value = false
+  error.value = { title: '已完成范围无效', detail, kind: 'progress' }
 }
 
 async function fetchPage(targetPage: number): Promise<void> {
@@ -558,35 +455,55 @@ async function fetchPage(targetPage: number): Promise<void> {
   error.value = null
 
   try {
-    const requestSpec = buildCharactersRequest(trimmedQuery.value, safeTarget)
+    // 记录本次请求是否为限定 POST 以及发起时的范围签名；响应落地前重新核对。
+    const requestLimited = completedOnly.value
+    const requestScopeSignature = scopeSignature.value
+    const requestSpec = buildCharactersRequest(props.endpoint, {
+      query: trimmedQuery.value,
+      page: safeTarget,
+      chapter: props.chapter,
+      progress: {
+        completedOnly: completedOnly.value,
+        boundRelease: boundRelease.value,
+        completedIds: completedIds.value,
+      },
+    })
     const response = await fetch(requestSpec.url, {
       ...requestSpec.init,
       signal: controller.signal,
     })
     if (seq !== requestSeq) return
-    if (!response.ok) {
-      let serverMessage = ''
-      let serverCode = ''
-      try {
-        const payload: unknown = await response.json()
-        if (isRecord(payload)) {
-          if (typeof payload.message === 'string') serverMessage = payload.message.slice(0, 160)
-          if (typeof payload.code === 'string') serverCode = payload.code
-        }
-      } catch {
-        /* non-JSON error body */
-      }
-      throw new CharactersRequestError(response.status, serverMessage, serverCode)
-    }
+    if (!response.ok) throw await readCharacterApiError(response)
     let payload: unknown
     try {
       payload = await response.json()
     } catch {
-      throw new CharactersRequestError(0, 'invalid json', 'invalid_payload')
+      throw new CharacterApiError(0, 'invalid json', 'invalid_payload')
     }
     if (seq !== requestSeq) return
-    const parsed = validateResponse(payload)
-    if (!parsed) throw new CharactersRequestError(0, 'invalid payload', 'invalid_payload')
+    const parsed = validateCharactersResponse(payload)
+    if (!parsed) throw new CharacterApiError(0, 'invalid payload', 'invalid_payload')
+
+    // 限定模式 200 响应落地前重新校验：当前范围仍 ready、manifest/bound 未变、
+    // 响应 release 与当前绑定/目录一致；旧 release 一律拒绝，不渲染旧行、
+    // 不写关注快照、不自动重载、不回退 GET。
+    if (requestLimited) {
+      if (!completedOnly.value) return
+      if (!progressScopeReady.value) {
+        rejectLimitedCharacterScope('当前已完成范围未就绪；请重新载入目录后再试，或退出只看已完成。')
+        return
+      }
+      if (scopeSignature.value !== requestScopeSignature) return
+      if (parsed.release !== manifestRelease.value || parsed.release !== boundRelease.value) {
+        rejectLimitedCharacterScope(
+          '角色统计版本与当前剧情目录不一致；请重新载入目录后再试，或退出只看已完成。',
+        )
+        return
+      }
+    } else if (completedOnly.value) {
+      // 普通 GET 在途期间切到限定：旧响应不落地，由 scope watcher 的 POST 查询接管。
+      return
+    }
 
     // 索引热更新后页码可能超出末页：自动回退到新的末页重新取一次
     const lastPage = Math.max(1, Math.ceil(parsed.total / PAGE_SIZE))
@@ -621,8 +538,8 @@ async function fetchPage(targetPage: number): Promise<void> {
     }
     if (controller.signal.aborted) return
     loading.value = false
-    if (caught instanceof CharactersRequestError) {
-      if (completedOnly.value && caught.status === 409 && caught.code === 'stale_release') {
+    if (caught instanceof CharacterApiError) {
+      if (completedOnly.value && isStaleReleaseError(caught)) {
         if (!staleAutoReloaded) {
           staleAutoReloaded = true
           items.value = []
@@ -644,12 +561,7 @@ async function fetchPage(targetPage: number): Promise<void> {
         }
         return
       }
-      if (
-        completedOnly.value &&
-        ['bad_quest_ids', 'bad_release', 'bad_body', 'unsupported_media_type', 'payload_too_large'].includes(
-          caught.code,
-        )
-      ) {
+      if (completedOnly.value && isInvalidProgressError(caught)) {
         error.value = {
           title: '已完成范围无效',
           detail:
@@ -771,6 +683,70 @@ function selectCharacter(name: string): void {
   emit('select', trimmed)
 }
 
+/* ==========================================================================
+ * Appearances view integration (AppearanceList.vue)
+ * ========================================================================== */
+
+function openAppearances(name: string): void {
+  const trimmed = String(name || '').trim()
+  if (!trimmed) return
+  cancelDebounce()
+  appearanceTarget.value = trimmed
+}
+
+function closeAppearances(options: { focus?: boolean } = {}): void {
+  const targetName = appearanceTarget.value
+  if (!targetName) return
+  appearanceTarget.value = ''
+  // 出场视图期间 scope 可能变化导致角色列表已被清空；返回时按当前范围重查。
+  const needFetch = !items.value.length && !loading.value && !error.value && !progressBlocked.value
+  if (needFetch) void fetchPage(page.value)
+  if (options.focus !== false) {
+    void nextTick(() => {
+      const root = dialogRef.value
+      if (!root) return
+      const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.char-appear-btn'))
+      const match = buttons.find((el) => el.dataset.charName === targetName)
+      if (match) {
+        match.focus({ preventScroll: true })
+        return
+      }
+      searchInputRef.value?.focus({ preventScroll: true })
+    })
+  }
+}
+
+function handleAppearanceBack(): void {
+  closeAppearances()
+}
+
+function handleAppearanceRead(payload: {
+  questId: number
+  beat: number
+  linkRelease?: string
+}): void {
+  const questId = toPositiveInt(payload?.questId)
+  const beat = toNonNegativeInt(payload?.beat)
+  if (questId === null || beat === null) return
+  // 来源版本只透传 AppearanceList 给出的合法 linkRelease（出场响应的 release），
+  // 绝不回退到当前 manifestRelease；缺失/非法时不带版本，由 Explore 决定降级。
+  const sourceRelease = safeReleaseToken(payload?.linkRelease)
+  if (completedOnly.value) {
+    // 限制模式双层校验：范围必须严格就绪、该任务已完成且来源版本与当前版本一致。
+    if (!progressScopeReady.value || !progress.allows(questId)) return
+    if (
+      !sourceRelease ||
+      sourceRelease !== manifestRelease.value ||
+      sourceRelease !== boundRelease.value
+    ) {
+      return
+    }
+  }
+  const request: { questId: number; beat: number; linkRelease?: string } = { questId, beat }
+  if (sourceRelease) request.linkRelease = sourceRelease
+  emit('read', request)
+}
+
 function requestClose(): void {
   emit('close')
 }
@@ -806,8 +782,14 @@ function focusableElements(): HTMLElement[] {
 
 function onWindowKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
-    if (event.isComposing) return
+    // 输入法组合期间（isComposing 或 IME 的 keyCode 229）的 Esc 只用于取消候选/组合，
+    // 不能当作关闭出场视图或角色弹层的快捷键，避免中文输入时误关弹层。
+    if (event.isComposing || event.keyCode === 229) return
     event.preventDefault()
+    if (appearanceTarget.value) {
+      closeAppearances()
+      return
+    }
     requestClose()
     return
   }
@@ -847,7 +829,8 @@ watch(scopeSignature, (signature) => {
   version.value = ''
   loading.value = false
   error.value = null
-  if (progressBlocked.value) return
+  // 出场视图中由 AppearanceList 自己处理范围重查；角色列表等返回时再按需重查。
+  if (progressBlocked.value || appearanceTarget.value) return
   void fetchPage(page.value)
 })
 
@@ -857,6 +840,15 @@ watch(
     cancelDebounce()
     page.value = 1
     if (bodyRef.value) bodyRef.value.scrollTop = 0
+    if (appearanceTarget.value) {
+      items.value = []
+      total.value = 0
+      release.value = ''
+      version.value = ''
+      loading.value = false
+      error.value = null
+      return
+    }
     void fetchPage(1)
   },
 )
@@ -892,6 +884,7 @@ onBeforeUnmount(() => {
       ref="dialogRef"
       id="character-browser-dialog"
       class="char-dialog"
+      :data-view="appearanceTarget ? 'appearances' : 'characters'"
       :data-progress-release="boundRelease"
       :data-manifest-release="manifestRelease"
       :data-progress-scope-ready="progressScopeReady ? 'true' : 'false'"
@@ -919,6 +912,17 @@ onBeforeUnmount(() => {
         </button>
       </header>
 
+      <AppearanceList
+        v-if="appearanceTarget"
+        :endpoint="appearancesEndpoint"
+        :speaker="appearanceTarget"
+        :chapter="chapter"
+        :chapter-label="chapterLabel"
+        @read="handleAppearanceRead"
+        @back="handleAppearanceBack"
+      />
+
+      <template v-else>
       <div class="char-toolbar">
         <form class="char-search-form" role="search" novalidate @submit.prevent="submitNameSearch">
           <span class="char-search-icon" aria-hidden="true">
@@ -1166,6 +1170,21 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
+                class="char-appear-btn"
+                data-testid="character-appearances"
+                :data-char-name="item.name"
+                :aria-label="`按任务浏览「${item.name}」的出场`"
+                :title="`按任务浏览 ${item.name} 的出场`"
+                @click="openAppearances(item.name)"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M5 7h9M5 12h9M5 17h6" stroke-linecap="round" />
+                  <path d="m16 9 3 3-3 3" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="char-appear-text">按任务</span>
+              </button>
+              <button
+                type="button"
                 class="char-fav-btn"
                 :class="{ 'is-fav': isFavorite(item.name) }"
                 data-testid="character-fav"
@@ -1226,6 +1245,7 @@ onBeforeUnmount(() => {
           </button>
         </nav>
       </footer>
+      </template>
     </section>
   </div>
 </template>
@@ -1886,6 +1906,38 @@ onBeforeUnmount(() => {
   color: var(--ex-gold-strong, #f1d6a0);
 }
 
+.char-appear-btn {
+  flex: 0 0 auto;
+  min-width: 68px;
+  min-height: 44px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1px solid rgba(216, 184, 122, 0.3);
+  border-radius: 12px;
+  background: rgba(216, 184, 122, 0.06);
+  color: var(--ex-gold-strong, #f1d6a0);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.char-appear-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+}
+
+.char-appear-btn:hover {
+  border-color: rgba(216, 184, 122, 0.58);
+  background: rgba(216, 184, 122, 0.13);
+  color: var(--ex-gold-strong, #f1d6a0);
+}
+
 .char-fav-btn {
   flex: 0 0 auto;
   min-width: 68px;
@@ -2087,6 +2139,11 @@ onBeforeUnmount(() => {
     padding: 0 8px;
   }
 
+  .char-appear-btn {
+    min-width: 62px;
+    padding: 0 8px;
+  }
+
   .char-foot {
     padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
   }
@@ -2111,6 +2168,21 @@ onBeforeUnmount(() => {
 
   .char-row-go {
     padding-left: 1px;
+  }
+
+  .char-appear-text {
+    display: none;
+  }
+
+  .char-appear-btn {
+    min-width: 44px;
+    width: 44px;
+    padding: 0;
+  }
+
+  .char-appear-btn svg {
+    width: 16px;
+    height: 16px;
   }
 
   .char-fav-btn svg {

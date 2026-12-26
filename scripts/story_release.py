@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""FFXIV 2.0 统一版本发布编排 CLI（剧情静态包 + 检索索引 + 可选译文/选项包）。
+"""FFXIV 2.0 统一版本发布编排 CLI（剧情静态包 + 检索索引 + 可选译文/选项/前置包）。
 
 只做“编排/发布/回滚”，不重复业务逻辑：直接复用
   * scripts/story_export.py     导出/校验剧情静态包
   * scripts/story_translations.py  可选构建/校验 en/ja 译文包（--with-translations）
   * scripts/story_choices.py    可选构建/校验选项叠加包（--with-choices）
+  * scripts/story_prerequisites.py 可选构建/校验任务前置包（--with-prerequisites）
   * apis/story_search.py        构建/校验 SQLite 检索索引
 
 发布根目录（--root，或环境变量 FFXIV_STORY_RELEASE_ROOT）布局::
 
     <root>/
-      versions/<build>/story/       剧情静态包（manifest.json + <release>/ + 可选 translations/、choices/）
+      versions/<build>/story/       剧情静态包（manifest.json + <release>/ + 可选 translations/、choices/、prerequisites/）
       versions/<build>/index/       检索索引目录（current.json + releases/<release>.sqlite）
       versions/<build>/view/        静态服务视图（由本工具生成/刷新，见下）
         manifest.json -> ../story/manifest.json
         <release> -> ../../<保留build>/story/<release>      （所有保留版本的历史 release 链接）
         translations/<release> -> ../../../<build>/story/translations/<release>
         choices/<release> -> ../../../<build>/story/choices/<release>
+        prerequisites/<release>.json -> ../../../<build>/story/prerequisites/<release>.json
       versions/<build>/release.json 本次构建的发布元数据
       current -> versions/<build>   ★统一原子指针（当前生效版本）
       previous -> versions/<build>  上一个生效版本（供 rollback）
@@ -35,9 +37,12 @@
     （当前 build 无译文则不存在/404）；其它历史 release 选最近一次带译文的保留 build。
   * 选项包规范 URL /story/choices/<release>/...：与译文同策略——当前 release 跟随当前
     build（无选项包则 404）；其它历史 release 选最近一次带选项包的保留 build。
-  * 同 release 可并存无译文/无选项包/仅译文/仅选项/两者皆有的多个 build：
+  * 任务前置包规范 URL /story/prerequisites/<release>.json：与译文/选项同策略——当前
+    release 跟随当前 build（无前置包则 404）；其它历史 release 选最近一次带前置包的保留 build。
+  * 同 release 可并存无译文/无选项包/无前置包/仅译文/仅选项/仅前置包及组合的多个 build：
       base=<release>；译文=<release>--tr-<safe tv>-<tr8>；
-      选项=<release>--ch-<ch8>；两者=<release>--tr-<safe tv>-<tr8>--ch-<ch8>。
+      选项=<release>--ch-<ch8>；前置=<release>--pr-<pr8>；
+      组合按 tr/ch/pr 顺序追加（如 --tr-...--ch-...--pr-...）。
   * <root>/story -> current/view 与 index 视图是稳定链接；首次/旧布局下由 build/activate/
     rollback/repair 自动升级（旧布局为 story -> current/story，无 view/；verify 会提示 repair）。
   * 切换前预检 current/previous/story/index/view 路径：普通文件/目录一律拒绝覆盖；
@@ -48,11 +53,12 @@
     报告 previous_error；repair 或 activate --to 当前版本可清理异常 previous。
   * 损坏 current：activate --to <build>、rollback（若 previous 有效）或 repair 均可显式恢复；
     repair 自动选择 current/previous/最近校验通过的保留版本。
-  * 每次 build 都在 <root>/.staging/<随机>/ 完成 导出 → 可选译文/选项包 → 索引 → 全部校验，
+  * 每次 build 都在 <root>/.staging/<随机>/ 完成 导出 → 可选译文/选项/前置包 → 索引 → 全部校验，
     再原子移动到 versions/<build>；--no-activate 不切指针，但会刷新当前视图以纳入新保留版本。
-  * build 名：按是否带译文/选项包追加后缀（旧的无后缀/仅译文名保持不变）：
+  * build 名：按是否带译文/选项包/前置包追加后缀（旧的无后缀/仅译文名保持不变）：
     无译文无选项=release；仅译文=release--tr-<safe-version>-<译文树摘要前8位>；
-    仅选项=release--ch-<选项树摘要前8位>；两者=release--tr-...--ch-...。
+    仅选项=release--ch-<选项树摘要前8位>；仅前置=release--pr-<前置摘要前8位>；
+    组合=release--tr-...--ch-...--pr-...（按需出现）。
   * 无本机路径硬编码；脚本位置由本文件推导，上游/CSV 路径默认由既有脚本推导，
     也可显式传 --source / --reader-out / --mix。
   * 不联网、不写数据库、不触碰线上；仅写 --root 目录。
@@ -64,6 +70,8 @@
         --with-translations --translations-version 7.58
     python scripts/story_release.py build --root /tmp/ffxiv-v2-release --version 2026.10.06.0000.0000 \
         --with-translations --translations-version 7.58 --with-choices
+    python scripts/story_release.py build --root /tmp/ffxiv-v2-release --version 2026.10.06.0000.0000 \
+        --with-translations --translations-version 7.58 --with-choices --with-prerequisites
     python scripts/story_release.py verify  --root /tmp/ffxiv-v2-release
     python scripts/story_release.py status  --root /tmp/ffxiv-v2-release
     python scripts/story_release.py rollback --root /tmp/ffxiv-v2-release
@@ -98,6 +106,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 STORY_EXPORT_SCRIPT = REPO_ROOT / "scripts" / "story_export.py"
 STORY_TRANSLATIONS_SCRIPT = REPO_ROOT / "scripts" / "story_translations.py"
 STORY_CHOICES_SCRIPT = REPO_ROOT / "scripts" / "story_choices.py"
+STORY_PREREQUISITES_SCRIPT = REPO_ROOT / "scripts" / "story_prerequisites.py"
 STORY_INDEX_SCRIPT = REPO_ROOT / "apis" / "story_search.py"
 
 ROOT_ENV = "FFXIV_STORY_RELEASE_ROOT"
@@ -421,6 +430,36 @@ def _verify_choices_package(story_dir: Path, release: str) -> Dict[str, Any]:
     return out
 
 
+def _verify_prerequisites_package(story_dir: Path, release: str) -> Dict[str, Any]:
+    """复用 scripts/story_prerequisites.py verify 校验任务前置包。
+
+    返回 {digest, quests, unknown, bytes}；digest 为生成器与发布编排共用的确定性
+    文件摘要（sha256("ffxiv-story-prerequisites-v1\\n" + 文件字节)）。
+    """
+    prereq_root = story_dir / "prerequisites"
+    info = _run_json(
+        [sys.executable, str(STORY_PREREQUISITES_SCRIPT), "verify",
+         "--story", str(story_dir), "--prerequisites", str(prereq_root)],
+        label="前置包校验", timeout=600,
+    )
+    if (info.get("ok") is not True
+            or info.get("action") != "verify-prerequisites"
+            or info.get("release") != release):
+        raise StoryReleaseError("前置包校验结果与剧情包不一致")
+    if info.get("subset") is True:
+        raise StoryReleaseError("完整发布不接受子集前置包（subset=true）")
+    digest = info.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise StoryReleaseError("前置包校验返回非法 digest: %r" % (digest,))
+    out: Dict[str, Any] = {"digest": digest}
+    for key in ("quests", "unknown", "bytes"):
+        val = info.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise StoryReleaseError("前置包校验返回非法 %s: %r" % (key, val))
+        out[key] = val
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # 发布目录/校验
 # --------------------------------------------------------------------------- #
@@ -550,6 +589,32 @@ def _verify_version_dir(vdir: Path, build: str, *, index_python: str,
         if any(ch_meta.get(k) is not None for k in ("digest", "files", "lines", "options", "bytes")):
             raise StoryReleaseError("发布元数据选项字段与 enabled=false 不一致: %s" % build)
 
+    # 前置包：旧版本 release.json 可能没有 prerequisites 字段（按 disabled 兼容）。
+    pr_meta = meta.get("prerequisites")
+    if pr_meta is None:
+        pr_meta = {"enabled": False}
+    if not isinstance(pr_meta, dict) or not isinstance(pr_meta.get("enabled"), bool):
+        raise StoryReleaseError("发布元数据 prerequisites 非法: %s" % build)
+    pr_info: Dict[str, Any] = {"enabled": pr_meta["enabled"]}
+    if pr_meta["enabled"]:
+        if (not isinstance(pr_meta.get("digest"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", pr_meta["digest"])):
+            raise StoryReleaseError("发布元数据前置 digest 非法: %s" % build)
+        for key in ("quests", "unknown", "bytes"):
+            val = pr_meta.get(key)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise StoryReleaseError("发布元数据前置 %s 非法: %s" % (key, build))
+        checked_pr = _verify_prerequisites_package(story_dir, release)
+        if any(pr_meta.get(key) != checked_pr[key]
+               for key in ("digest", "quests", "unknown", "bytes")):
+            raise StoryReleaseError("发布元数据前置摘要/统计与前置包不一致: %s" % build)
+        pr_info.update(checked_pr)
+    else:
+        if (story_dir / "prerequisites").exists():
+            raise StoryReleaseError("无前置版本却存在 story/prerequisites: %s" % build)
+        if any(pr_meta.get(k) is not None for k in ("digest", "quests", "unknown", "bytes")):
+            raise StoryReleaseError("发布元数据前置字段与 enabled=false 不一致: %s" % build)
+
     return {
         "build": build,
         "release": release,
@@ -565,6 +630,7 @@ def _verify_version_dir(vdir: Path, build: str, *, index_python: str,
                   "size_bytes": index_verify.get("size_bytes")},
         "translations": tr_info,
         "choices": ch_info,
+        "prerequisites": pr_info,
     }
 
 
@@ -637,6 +703,11 @@ def _retained_build_entries(root: Path) -> Dict[str, Dict[str, Any]]:
         tr_ok = (tr.get("enabled") is True) and (d / "story" / "translations" / release).is_dir()
         ch = meta.get("choices") if isinstance(meta.get("choices"), dict) else {}
         ch_ok = (ch.get("enabled") is True) and (d / "story" / "choices" / release).is_dir()
+        pr = meta.get("prerequisites") if isinstance(meta.get("prerequisites"), dict) else {}
+        pr_ok = (
+            (pr.get("enabled") is True)
+            and (d / "story" / "prerequisites" / (release + ".json")).is_file()
+        )
         entries[d.name] = {
             "build": d.name,
             "release": release,
@@ -646,15 +717,19 @@ def _retained_build_entries(root: Path) -> Dict[str, Dict[str, Any]]:
             "translations_version": tr.get("version") if tr_ok else None,
             "choices": ch_ok,
             "choices_digest": ch.get("digest") if ch_ok else None,
+            "prerequisites": pr_ok,
+            "prerequisites_digest": pr.get("digest") if pr_ok else None,
         }
     return entries
 
 
 def _latest_entry(cands, *, require_translations: bool = False,
-                  require_choices: bool = False):
+                  require_choices: bool = False,
+                  require_prerequisites: bool = False):
     pool = [e for e in cands
             if (not require_translations or e["translations"])
-            and (not require_choices or e["choices"])]
+            and (not require_choices or e["choices"])
+            and (not require_prerequisites or e["prerequisites"])]
     if not pool:
         return None
     return max(pool, key=lambda e: (e["created_at"], e["build"]))
@@ -672,6 +747,9 @@ def _expected_view_links(root: Path, target_build: str) -> Dict[str, str]:
       * choices/<release> -> ../../../<build>/story/choices/<release>
           - 与译文同策略：当前 release 跟随 target（target 无选项包则 404）；
             其它历史 release 选最近一次带选项包的保留 build。
+      * prerequisites/<release>.json -> ../../../<build>/story/prerequisites/<release>.json
+          - 与译文/选项同策略：当前 release 跟随 target（target 无前置包则 404）；
+            其它历史 release 选最近一次带前置包的保留 build。
     """
     entries = _retained_build_entries(root)
     target = entries.get(target_build)
@@ -709,6 +787,18 @@ def _expected_view_links(root: Path, target_build: str) -> Dict[str, str]:
             ch_build = chosen_ch["build"] if chosen_ch is not None else None
         if ch_build is not None:
             spec["choices/" + rel] = "../../../%s/story/choices/%s" % (ch_build, rel)
+        if rel == target_release:
+            pr_build = target_build if target["prerequisites"] else None
+        else:
+            chosen_pr = _latest_entry(
+                [e for e in entries.values() if e["release"] == rel and e["prerequisites"]],
+                require_prerequisites=True,
+            )
+            pr_build = chosen_pr["build"] if chosen_pr is not None else None
+        if pr_build is not None:
+            spec["prerequisites/%s.json" % rel] = (
+                "../../../%s/story/prerequisites/%s.json" % (pr_build, rel)
+            )
     return spec
 
 
@@ -729,7 +819,7 @@ def _view_problems(root: Path, target_build: str):
     except OSError as exc:
         return ["无法读取视图目录 %s: %s" % (view_path, exc)], spec
     for entry in entries:
-        if entry.name in ("translations", "choices"):
+        if entry.name in ("translations", "choices", "prerequisites"):
             prefix = entry.name + "/"
             if _path_kind(entry) != "dir":
                 issues.append("视图 %s 不是目录: %s" % (entry.name, entry))
@@ -780,6 +870,7 @@ def _prepare_view_dir(root: Path, target_build: str) -> Dict[str, Any]:
         tmp_view.mkdir(parents=False, exist_ok=False)
         (tmp_view / "translations").mkdir()
         (tmp_view / "choices").mkdir()
+        (tmp_view / "prerequisites").mkdir()
         for rel, want in spec.items():
             p = tmp_view / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -1132,17 +1223,24 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
         raise StoryReleaseError("--version 必填（剧情来源客户端版本，写入静态包 manifest.version）")
     with_translations = bool(args.with_translations)
     with_choices = bool(getattr(args, "with_choices", False))
+    with_prerequisites = bool(getattr(args, "with_prerequisites", False))
     tv = (args.translations_version or "").strip()
     if with_translations and not tv:
         raise StoryReleaseError("--with-translations 需要同时提供 --translations-version（译文数据版本，如 7.58）")
     if not with_translations and tv:
         raise StoryReleaseError("--translations-version 仅在 --with-translations 时有效")
-    if not (with_translations or with_choices) and (args.reader_out or args.mix):
-        raise StoryReleaseError("--reader-out/--mix 仅在 --with-translations 或 --with-choices 时有效")
+    if not (with_translations or with_choices or with_prerequisites) and (args.reader_out or args.mix):
+        raise StoryReleaseError(
+            "--reader-out/--mix 仅在 --with-translations、--with-choices 或 --with-prerequisites 时有效"
+        )
+    if not (with_translations or with_choices) and args.mix:
+        raise StoryReleaseError("--mix 仅在 --with-translations 或 --with-choices 时有效")
     index_python = _find_index_python(args.index_python)
     required_scripts = [STORY_EXPORT_SCRIPT, STORY_TRANSLATIONS_SCRIPT, STORY_INDEX_SCRIPT]
     if with_choices:
         required_scripts.append(STORY_CHOICES_SCRIPT)
+    if with_prerequisites:
+        required_scripts.append(STORY_PREREQUISITES_SCRIPT)
     for script in required_scripts:
         if not script.is_file():
             raise StoryReleaseError("缺少依赖脚本: %s" % script)
@@ -1232,6 +1330,34 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
             else:
                 _emit_progress("[2/4] 跳过可选选项包")
 
+            pr_info: Dict[str, Any] = {"enabled": False}
+            if with_prerequisites:
+                _emit_progress("[2/4] 构建可选前置包（story_prerequisites.py）")
+                pr_cmd = [sys.executable, str(STORY_PREREQUISITES_SCRIPT),
+                          "--story", str(story_stage),
+                          "--out", str(story_stage / "prerequisites")]
+                if args.reader_out:
+                    pr_cmd += ["--reader-out", args.reader_out]
+                pr_summary = _run_json(pr_cmd, label="前置包构建", timeout=3600)
+                if pr_summary.get("ok") is not True or pr_summary.get("release") != release:
+                    raise StoryReleaseError("前置包构建结果与剧情包不一致")
+                expected_pr_file = (story_stage / "prerequisites" / (release + ".json")).resolve()
+                if (pr_summary.get("file") is not None
+                        and Path(str(pr_summary["file"])).resolve() != expected_pr_file):
+                    raise StoryReleaseError(
+                        "前置包构建输出路径与暂存路径不一致: %r" % pr_summary.get("file")
+                    )
+                checked_pr = _verify_prerequisites_package(story_stage, release)
+                pr_info = {"enabled": True, **checked_pr}
+                for key in ("quests", "unknown", "bytes", "digest"):
+                    if pr_summary.get(key) is not None and pr_summary.get(key) != checked_pr[key]:
+                        raise StoryReleaseError(
+                            "前置包构建 %s 与文件校验不一致（%r != %r）"
+                            % (key, pr_summary.get(key), checked_pr[key])
+                        )
+            else:
+                _emit_progress("[2/4] 跳过可选前置包")
+
             _emit_progress("[3/4] 构建检索索引（story_search.py build）")
             idx_summary = _run_json(
                 [index_python, str(STORY_INDEX_SCRIPT), "build",
@@ -1249,6 +1375,8 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                 build_id += "--tr-%s-%s" % (_safe_token(tv), tr_info["digest"][:8])
             if with_choices:
                 build_id += "--ch-%s" % ch_info["digest"][:8]
+            if with_prerequisites:
+                build_id += "--pr-%s" % pr_info["digest"][:8]
             if not BUILD_RE.fullmatch(build_id) or len(build_id) > 160:
                 raise StoryReleaseError("构建出的 build 名称非法或过长: %r" % build_id)
 
@@ -1294,6 +1422,13 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                     "options": ch_info.get("options") if with_choices else None,
                     "bytes": ch_info.get("bytes") if with_choices else None,
                 },
+                "prerequisites": {
+                    "enabled": with_prerequisites,
+                    "digest": pr_info.get("digest") if with_prerequisites else None,
+                    "quests": pr_info.get("quests") if with_prerequisites else None,
+                    "unknown": pr_info.get("unknown") if with_prerequisites else None,
+                    "bytes": pr_info.get("bytes") if with_prerequisites else None,
+                },
             }
             _atomic_write_json(staging / "release.json", state_meta)
 
@@ -1323,6 +1458,11 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                     raise StoryReleaseError("已存在同名 build 但选项开关不一致: %s" % build_id)
                 if with_choices and old_ch.get("digest") != ch_info["digest"]:
                     raise StoryReleaseError("已存在同名 build 但选项内容摘要不一致: %s" % build_id)
+                old_pr = old_meta.get("prerequisites") if isinstance(old_meta.get("prerequisites"), dict) else {"enabled": False}
+                if bool(old_pr.get("enabled", False)) is not with_prerequisites:
+                    raise StoryReleaseError("已存在同名 build 但前置开关不一致: %s" % build_id)
+                if with_prerequisites and old_pr.get("digest") != pr_info["digest"]:
+                    raise StoryReleaseError("已存在同名 build 但前置内容摘要不一致: %s" % build_id)
                 reused = True
             else:
                 os.replace(str(staging), str(final_dir))
@@ -1368,6 +1508,7 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                 "version": version,
                 "translations": final_meta.get("translations", {"enabled": False}),
                 "choices": final_meta.get("choices", {"enabled": False}),
+                "prerequisites": final_meta.get("prerequisites", {"enabled": False}),
                 "reused": reused,
                 "activated": activated,
                 "changed": changed,
@@ -1387,6 +1528,7 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                     "index_sha256": staged_check["index"]["sha256"],
                     "translations_digest": staged_check["translations"].get("digest"),
                     "choices_digest": staged_check["choices"].get("digest"),
+                    "prerequisites_digest": staged_check["prerequisites"].get("digest"),
                 },
             }
             return summary
@@ -1462,6 +1604,7 @@ def cmd_verify(args: argparse.Namespace) -> Dict[str, Any]:
             "index": info["index"],
             "translations": info["translations"],
             "choices": info["choices"],
+            "prerequisites": info["prerequisites"],
             "ok": not base["errors"],
         })
         return base
@@ -1496,6 +1639,7 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
             meta = _read_build_meta(root, d.name) or {}
             tr = meta.get("translations") or {}
             ch = meta.get("choices") if isinstance(meta.get("choices"), dict) else {}
+            pr = meta.get("prerequisites") if isinstance(meta.get("prerequisites"), dict) else {}
             builds.append({
                 "build": d.name,
                 "release": meta.get("release"),
@@ -1505,6 +1649,9 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
                 "choices": {"enabled": bool(ch.get("enabled")),
                             "files": ch.get("files"), "lines": ch.get("lines"),
                             "options": ch.get("options")},
+                "prerequisites": {"enabled": bool(pr.get("enabled")),
+                                  "quests": pr.get("quests"), "unknown": pr.get("unknown"),
+                                  "digest": pr.get("digest")},
                 "created_at": meta.get("created_at"),
                 "is_current": d.name == current,
                 "is_previous": d.name == previous,
@@ -1696,7 +1843,7 @@ def cmd_repair(args: argparse.Namespace) -> Dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="story_release.py",
-        description="FFXIV 2.0 统一版本发布编排（剧情静态包 + 检索索引 + 可选译文/选项包；离线）",
+        description="FFXIV 2.0 统一版本发布编排（剧情静态包 + 检索索引 + 可选译文/选项/前置包；离线）",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -1709,10 +1856,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="同时构建/发布可选 en/ja 译文包（需 --translations-version）")
     b.add_argument("--with-choices", action="store_true",
                    help="同时构建/发布可选选项叠加包（复用 scripts/story_choices.py；不修改 beat 编号）")
+    b.add_argument("--with-prerequisites", action="store_true",
+                   help="同时构建/发布可选任务前置包（复用 scripts/story_prerequisites.py；<release>.json）")
     b.add_argument("--translations-version", "--translation-version", dest="translations_version",
                    default=None, help="译文数据版本（如 7.58；仅 --with-translations 时有效）")
     b.add_argument("--reader-out", default=None,
-                   help="可选：上游 ffxiv-story-reader/atlas/out（透传 story_translations.py / story_choices.py）")
+                   help="可选：上游 ffxiv-story-reader/atlas/out（透传 story_translations.py / story_choices.py / story_prerequisites.py）")
     b.add_argument("--mix", default=None,
                    help="可选：ffxiv-datamining-mixed 根目录（透传 story_translations.py / story_choices.py）")
     b.add_argument("--index-python", default=None,

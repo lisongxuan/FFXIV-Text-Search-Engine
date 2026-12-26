@@ -6,9 +6,8 @@ dist
 dist-ssr
 *.local
 
-# lock
+# other package managers' lockfiles
 yarn.lock
-package-lock.json
 pnpm-lock.yaml
 
 *.log

@@ -11,8 +11,10 @@ import {
 } from 'vue'
 import LineTranslations from './LineTranslations.vue'
 import ReadingShelf from './ReadingShelf.vue'
+import StoryChoices from './StoryChoices.vue'
 import { useProgress } from './progress'
 import { storyStore } from './storyBridge'
+import { createStoryChoicesController } from './storyChoices'
 import {
   MAX_FAVORITES,
   MAX_RECENT,
@@ -668,11 +670,16 @@ const currentCompleted = computed(() => {
   if (!current || !progressBound.value) return false
   return progress.completed(current.id)
 })
-/** Source choice lines for the current quest, keyed by decimal zero-based beat string. */
-const choiceOptions = ref<Record<string, string[]>>({})
-let choicesRun = 0
-let choicesAbort: AbortController | null = null
-const choicesCache = new Map<string, Record<string, string[]>>()
+/** Optional source-choice overlay; loading/validation/cache live in storyChoices.ts. */
+const storyChoices = createStoryChoicesController({
+  fetchChoices: (url, signal) => fetchJson(url, signal, true),
+  choicesUrl: (release, questId) => assetUrl(`story/choices/${release}/${questId}.json`),
+  isStillCurrent: (release, questId) =>
+    !disposed &&
+    manifest.value?.release === release &&
+    quest.value?.id === questId &&
+    isQuestAllowed(questId),
+})
 
 /* ==========================================================================
  * Derived data
@@ -1114,8 +1121,7 @@ function syncFromProps(): void {
   const id = normalizeQuestId(rawId)
   if (id === null) {
     clearLockedState()
-    cancelChoices()
-    choiceOptions.value = {}
+    storyChoices.clear()
     invalidQuestNotice.value = rawId !== undefined && rawId !== null ? '链接中的任务编号无效，请从目录重新选择任务。' : ''
     targetSpec.value = null
     openTranslationBeat.value = null
@@ -1165,8 +1171,7 @@ async function init(): Promise<void> {
   manifestError.value = ''
   manifest.value = null
   clearLockedState()
-  cancelChoices()
-  choiceOptions.value = {}
+  storyChoices.clear()
   expandedRuns.clear()
   openTranslationBeat.value = null
   catalogLoading.value = false
@@ -1262,7 +1267,7 @@ function applyQuestData(value: StoryQuest, run: number): void {
   questError.value = ''
   const focusReader = pendingFocusReader
   pendingFocusReader = false
-  loadChoicesForQuest(value)
+  storyChoices.load(manifest.value?.release ?? '', value.id, value.beats)
   void nextTick(() => {
     if (disposed || run !== questRun) return
     if (!isQuestAllowed(value.id)) {
@@ -1290,8 +1295,7 @@ async function openQuest(id: number): Promise<void> {
     return
   }
   clearLockedState()
-  cancelChoices()
-  choiceOptions.value = {}
+  storyChoices.clear()
   recentSuppressedKey = null
   const run = ++questRun
   questAbort?.abort()
@@ -2091,91 +2095,8 @@ function jumpToSavedTarget(target: {
  * Completed-only mode ("只看已完成"), internal access guard & source choices
  * ========================================================================== */
 
-function validateQuestChoices(
-  raw: unknown,
-  release: string,
-  questId: number,
-  value: StoryQuest,
-): Record<string, string[]> {
-  if (!isRecord(raw)) return {}
-  if (raw.release !== release || raw.questId !== questId) return {}
-  if (!isRecord(raw.lines)) return {}
-  const lines: Record<string, string[]> = {}
-  for (const [beatKey, rawOptions] of Object.entries(raw.lines)) {
-    if (!/^(0|[1-9]\d*)$/.test(beatKey)) continue
-    const beatIndex = Number(beatKey)
-    if (!Number.isSafeInteger(beatIndex) || beatIndex < 0 || beatIndex >= value.beats.length) continue
-    if (value.beats[beatIndex]?.kind !== 2) continue
-    if (!Array.isArray(rawOptions)) continue
-    const options: string[] = []
-    for (const rawOption of rawOptions) {
-      if (typeof rawOption !== 'string') continue
-      const text = rawOption.trim()
-      if (text) options.push(text)
-    }
-    if (options.length === 0) continue
-    lines[String(beatIndex)] = options
-  }
-  return lines
-}
-
 function choiceOptionsFor(index: number): string[] {
-  return choiceOptions.value[String(index)] ?? []
-}
-
-function cancelChoices(): void {
-  choicesRun += 1
-  choicesAbort?.abort()
-  choicesAbort = null
-}
-
-/** Optional on-demand choices overlay; absent/invalid package silently means no options. */
-function loadChoicesForQuest(value: StoryQuest): void {
-  const currentManifest = manifest.value
-  const currentRelease = currentManifest?.release ?? ''
-  if (!currentManifest || !isQuestAllowed(value.id)) {
-    cancelChoices()
-    choiceOptions.value = {}
-    return
-  }
-  const cacheKey = `${currentRelease}:${value.id}`
-  if (choicesCache.has(cacheKey)) {
-    cancelChoices()
-    choiceOptions.value = { ...(choicesCache.get(cacheKey) ?? {}) }
-    return
-  }
-  const hasChoicesBeat = value.beats.some((beat) => beat.kind === 2 && beat.text.trim().length > 0)
-  if (!hasChoicesBeat) {
-    cancelChoices()
-    choiceOptions.value = {}
-    return
-  }
-  cancelChoices()
-  const run = choicesRun
-  const controller = new AbortController()
-  choicesAbort = controller
-  void (async () => {
-    try {
-      const raw = await fetchJson(
-        assetUrl(`story/choices/${currentRelease}/${value.id}.json`),
-        controller.signal,
-        true,
-      )
-      if (disposed || run !== choicesRun) return
-      if (!manifest.value || manifest.value.release !== currentRelease) return
-      if (!quest.value || quest.value.id !== value.id || !isQuestAllowed(value.id)) return
-      const lines = validateQuestChoices(raw, currentRelease, value.id, value)
-      choicesCache.set(cacheKey, lines)
-      choiceOptions.value = { ...lines }
-    } catch (error) {
-      if (disposed || run !== choicesRun || isAbortError(error)) return
-      // Missing/404/parse/shape/timeout: optional overlay is simply absent.
-      choicesCache.set(cacheKey, {})
-      if (quest.value?.id === value.id && isQuestAllowed(value.id)) choiceOptions.value = {}
-    } finally {
-      if (choicesAbort === controller) choicesAbort = null
-    }
-  })()
+  return storyChoices.optionsFor(index)
 }
 
 function clearLockedState(): void {
@@ -2193,8 +2114,7 @@ function showQuestLocked(id: number, target: TargetRequest | null = null): void 
     window.clearTimeout(progressTimer)
     progressTimer = 0
   }
-  cancelChoices()
-  choiceOptions.value = {}
+  storyChoices.clear()
   lockedQuestId.value = id
   lockedTargetSpec =
     target ??
@@ -2736,7 +2656,7 @@ onBeforeUnmount(() => {
   manifestAbort = null
   catalogAbort = null
   questAbort = null
-  cancelChoices()
+  storyChoices.cancel()
   if (keydownAttached && typeof window !== 'undefined') {
     window.removeEventListener('keydown', onWindowKeydown, true)
     keydownAttached = false
@@ -3716,24 +3636,11 @@ onBeforeUnmount(() => {
                           </button>
                         </div>
                         <p class="sr-text" v-text="block.text"></p>
-                        <div
+                        <StoryChoices
                           v-if="choiceOptionsFor(block.index).length > 0"
-                          class="sr-choices"
-                          data-testid="choice-options"
-                          :data-beat="block.index"
-                        >
-                          <ol class="sr-choice-list" aria-label="原始选项">
-                            <li
-                              v-for="(option, optionIndex) in choiceOptionsFor(block.index)"
-                              :key="optionIndex"
-                              class="sr-choice-option"
-                              data-testid="choice-option"
-                            >{{ option }}</li>
-                          </ol>
-                          <p class="sr-choice-note" data-testid="choice-options-note">
-                            选项来自原始文本，仅列出明确选项；条件与分支未还原，不影响正文阅读。
-                          </p>
-                        </div>
+                          :beat="block.index"
+                          :options="choiceOptionsFor(block.index)"
+                        />
                         <div
                           v-if="openTranslationBeat === block.index"
                           :id="'sr-trans-' + block.index"
@@ -8077,55 +7984,6 @@ onBeforeUnmount(() => {
   max-width: 460px;
 }
 
-.sr-choices {
-  margin-top: 10px;
-  padding: 9px 11px 9px;
-  border: 1px dashed rgba(226, 193, 127, 0.3);
-  border-radius: 10px;
-  background: rgba(226, 193, 127, 0.055);
-}
-
-.sr-choice-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.sr-choice-option {
-  position: relative;
-  padding-left: 14px;
-  color: var(--sr-ink);
-  font-family: var(--sr-serif);
-  font-size: 14px;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
-}
-
-.sr-choice-option::before {
-  content: "";
-  position: absolute;
-  top: 0.64em;
-  left: 2px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--sr-gold);
-  opacity: 0.85;
-}
-
-.sr-choice-note {
-  margin-top: 7px;
-  color: var(--sr-muted);
-  font-family: var(--sr-sans);
-  font-size: 10.5px;
-  letter-spacing: 0.02em;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
-}
-
 @media (max-width: 720px) {
   .sr-progress-toggle {
     min-height: 40px;
@@ -8139,18 +7997,6 @@ onBeforeUnmount(() => {
     font-size: 11.5px;
   }
 
-  .sr-choice-option {
-    font-size: 14px;
-    line-height: 1.7;
-  }
-
-  .sr-choice-note {
-    font-size: 11px;
-  }
-
-  .sr-choices {
-    padding: 9px 10px;
-  }
 }
 
 .sr-root.is-light-theme .sr-progress-toggle {
@@ -8205,8 +8051,4 @@ onBeforeUnmount(() => {
   color: var(--sr-mint);
 }
 
-.sr-root.is-light-theme .sr-choices {
-  border-color: color-mix(in srgb, var(--sr-gold) 38%, transparent);
-  background: color-mix(in srgb, var(--sr-gold) 7%, var(--sr-paper-soft));
-}
 </style>

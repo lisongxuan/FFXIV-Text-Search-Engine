@@ -365,6 +365,21 @@ def write_fake_choices(path: Path) -> Path:
     return path
 
 
+def write_prereq_fixture(reader: Path) -> Path:
+    """合成 quest/prereq.json（供真实 story_prerequisites.py 集成测试）。"""
+    raw = {
+        "1001": {"prev": [1004, 1002], "join": 1, "lock": [], "lockJoin": 2},
+        "1002": {"prev": [1004], "join": 2, "lock": [], "lockJoin": 2},
+        "1003": {"prev": [1002], "join": 1, "lock": [1004], "lockJoin": 2},
+        "9999": {"prev": [1001], "join": 1, "lock": [], "lockJoin": 2},
+    }
+    p = reader / "quest" / "prereq.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(raw, ensure_ascii=False, separators=(",", ":")) + "\n",
+                 encoding="utf-8")
+    return reader
+
+
 # --------------------------------------------------------------------------- #
 # 测试辅助
 # --------------------------------------------------------------------------- #
@@ -388,12 +403,15 @@ class ReleaseTestBase(unittest.TestCase):
         self.tmp = Path(self._td.name)
         self.root = self.tmp / "release-root"
         self.rd = write_rd_fixture(self.tmp / "rd")
+        self.reader_pr = write_prereq_fixture(self.tmp / "reader-pr")
         self.fake_tr = write_fake_translations(self.tmp / "fake_translations.py")
         self.fake_ch = write_fake_choices(self.tmp / "fake_choices.py")
         self._saved_tr = sr.STORY_TRANSLATIONS_SCRIPT
         self.addCleanup(setattr, sr, "STORY_TRANSLATIONS_SCRIPT", self._saved_tr)
         self._saved_ch = sr.STORY_CHOICES_SCRIPT
         self.addCleanup(setattr, sr, "STORY_CHOICES_SCRIPT", self._saved_ch)
+        self._saved_pr = sr.STORY_PREREQUISITES_SCRIPT
+        self.addCleanup(setattr, sr, "STORY_PREREQUISITES_SCRIPT", self._saved_pr)
 
     def build(self, version="v1", extra=(), env=None, expect=0):
         rc, out, err = run_main(
@@ -452,7 +470,7 @@ class ReleaseTestBase(unittest.TestCase):
         self.assertEqual(self.symlink("index/releases"), "../current/index/releases")
         manifest = json.loads((self.root / "story" / "manifest.json").read_text(encoding="utf-8"))
         build = self.symlink("current").split("/", 1)[1]
-        self.assertEqual(manifest["release"], build.split("--tr-")[0].split("--ch-")[0])
+        self.assertEqual(manifest["release"], build.split("--tr-")[0].split("--ch-")[0].split("--pr-")[0])
         view = self.root / "versions" / build / "view"
         self.assertTrue(view.is_dir() and not view.is_symlink())
         self.assertEqual(os.readlink(str(view / "manifest.json")), "../story/manifest.json")
@@ -1467,6 +1485,279 @@ class ChoicesBuildTests(ReleaseTestBase):
         v, _ = self.verify()
         self.assertTrue(v["ok"])
         self.assertTrue((self.root / "story" / "choices" / C["release"] / "1001.json").is_file())
+
+
+class PrerequisitesBuildTests(ReleaseTestBase):
+    """task-59：--with-prerequisites 版本命名/校验/历史视图/回滚/共存/旧布局兼容。"""
+
+    def test_prerequisites_naming_verify_views_and_coexistence(self):
+        sr.STORY_CHOICES_SCRIPT = self.fake_ch
+        sr.STORY_TRANSLATIONS_SCRIPT = self.fake_tr
+        A, _ = self.build("v1")
+        R1 = A["release"]
+        self.assertFalse(A["prerequisites"]["enabled"])
+        self.assertIsNone(A["prerequisites"]["digest"])
+        self.assertIsNone(A["prerequisites"]["quests"])
+        self.assertIsNone(A["prerequisites"]["unknown"])
+        self.assertIsNone(A["prerequisites"]["bytes"])
+        self.assert_current(A["build"], None)
+        self.assert_views()
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["prerequisites"], {"enabled": False})
+        view_a = self.root / "versions" / A["build"] / "view"
+        self.assertTrue((view_a / "translations").is_dir())
+        self.assertTrue((view_a / "choices").is_dir())
+        self.assertTrue((view_a / "prerequisites").is_dir())
+        self.assertEqual(list((view_a / "prerequisites").iterdir()), [])
+
+        # 仅前置包：build=R1--pr-<digest8>；文件为 story/prerequisites/<release>.json。
+        B, _ = self.build(
+            "v1", ["--with-prerequisites", "--reader-out", str(self.reader_pr)]
+        )
+        self.assertEqual(B["build"], R1 + "--pr-" + B["prerequisites"]["digest"][:8])
+        self.assertNotEqual(B["build"], A["build"])
+        self.assertTrue(B["prerequisites"]["enabled"])
+        self.assertEqual(B["prerequisites"]["quests"], 4)
+        self.assertEqual(B["prerequisites"]["unknown"], 1)
+        self.assertGreater(B["prerequisites"]["bytes"], 0)
+        self.assertEqual(len(B["prerequisites"]["digest"]), 64)
+        self.assertFalse(B["translations"]["enabled"])
+        self.assertFalse(B["choices"]["enabled"])
+        self.assert_current(B["build"], A["build"])
+        self.assert_views()
+        pr_file = (
+            self.root / "versions" / B["build"] / "story" / "prerequisites"
+            / (R1 + ".json")
+        )
+        self.assertTrue(pr_file.is_file())
+        pkg = json.loads(pr_file.read_text(encoding="utf-8"))
+        self.assertEqual(pkg["release"], R1)
+        self.assertEqual(
+            pkg["quests"],
+            {
+                "1001": {"all": [1002, 1004], "any": [], "unknown": False},
+                "1002": {"all": [], "any": [1004], "unknown": False},
+                "1003": {"all": [1002], "any": [], "unknown": True},
+                "1004": {"all": [], "any": [], "unknown": False},
+            },
+        )
+        view_b = self.root / "versions" / B["build"] / "view"
+        self.assertEqual(
+            os.readlink(str(view_b / "prerequisites" / (R1 + ".json"))),
+            "../../../%s/story/prerequisites/%s.json" % (B["build"], R1),
+        )
+        self.assertTrue((self.root / "story" / "prerequisites" / (R1 + ".json")).is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["prerequisites"], B["prerequisites"])
+        meta_b = json.loads(
+            (self.root / "versions" / B["build"] / "release.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(meta_b["prerequisites"], B["prerequisites"])
+
+        # 重复构建幂等复用（不改变 current/版本）。
+        B2, _ = self.build(
+            "v1", ["--with-prerequisites", "--reader-out", str(self.reader_pr)]
+        )
+        self.assertTrue(B2["reused"])
+        self.assertEqual(B2["build"], B["build"])
+        self.assertEqual(B2["prerequisites"], B["prerequisites"])
+
+        # 三包组合：tr + ch + pr 后缀顺序；verify/视图/元数据全部启用。
+        C, _ = self.build(
+            "v1",
+            [
+                "--with-translations", "--translations-version", "7.58",
+                "--with-choices", "--with-prerequisites",
+                "--reader-out", str(self.reader_pr),
+            ],
+        )
+        expected_c = (
+            R1 + "--tr-7.58-" + C["translations"]["digest"][:8]
+            + "--ch-" + C["choices"]["digest"][:8]
+            + "--pr-" + C["prerequisites"]["digest"][:8]
+        )
+        self.assertEqual(C["build"], expected_c)
+        self.assertTrue(C["translations"]["enabled"])
+        self.assertTrue(C["choices"]["enabled"])
+        self.assertTrue(C["prerequisites"]["enabled"])
+        self.assertEqual(C["prerequisites"], B["prerequisites"])
+        self.assert_current(C["build"], B["build"])
+        self.assert_views()
+        view_c = self.root / "versions" / C["build"] / "view"
+        self.assertEqual(
+            os.readlink(str(view_c / "prerequisites" / (R1 + ".json"))),
+            "../../../%s/story/prerequisites/%s.json" % (C["build"], R1),
+        )
+        self.assertTrue((self.root / "story" / "translations" / R1 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "choices" / R1 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "prerequisites" / (R1 + ".json")).is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["prerequisites"], C["prerequisites"])
+
+        # 历史 release 视图：当前 release 跟随当前 build（无前置包则 404），
+        # 非当前 release 取最近带前置包的保留 build。
+        E, _ = self.build(
+            "v2", ["--with-prerequisites", "--reader-out", str(self.reader_pr)]
+        )
+        R2 = E["release"]
+        self.assertEqual(E["build"], R2 + "--pr-" + E["prerequisites"]["digest"][:8])
+        self.assert_current(E["build"], C["build"])
+        self.assert_views()
+        self.assertTrue((self.root / "story" / "prerequisites" / (R2 + ".json")).is_file())
+        # 当前 release=R2；R1 作为历史 release 取最近带前置包 build（C）暴露。
+        self.assertTrue(
+            (self.root / "story" / "prerequisites" / (R1 + ".json")).exists()
+        )
+        self.run_cmd("activate", "--to", B["build"])
+        self.assert_current(B["build"], E["build"])
+        self.assert_views()
+        self.assertTrue((self.root / "story" / "prerequisites" / (R1 + ".json")).is_file())
+        self.assertTrue((self.root / "story" / "prerequisites" / (R2 + ".json")).is_file())
+        self.run_cmd("activate", "--to", A["build"])
+        self.assert_current(A["build"], B["build"])
+        self.assert_views()
+        self.assertFalse(
+            (self.root / "story" / "prerequisites" / (R1 + ".json")).exists()
+        )
+        self.assertTrue((self.root / "story" / "prerequisites" / (R2 + ".json")).is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.run_cmd("activate", "--to", B["build"])
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertTrue((self.root / "story" / "prerequisites" / (R1 + ".json")).is_file())
+
+    def test_prerequisites_old_layout_compatible(self):
+        A, _ = self.build("v1")
+        R1 = A["release"]
+        # 模拟旧版本/旧视图：release.json 无 prerequisites 字段、view 无 prerequisites 目录。
+        meta_path = self.root / "versions" / A["build"] / "release.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.pop("prerequisites", None)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        shutil.rmtree(self.root / "versions" / A["build"] / "view" / "prerequisites")
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["prerequisites"], {"enabled": False})
+        st, _ = self.status()
+        self.assertTrue(st["ok"])
+        self.assertFalse(st["builds"][0]["prerequisites"]["enabled"])
+        self.run_cmd("activate", "--to", A["build"])
+        self.run_cmd("repair")
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 后续带前置包构建可正常建立 view/prerequisites 链接。
+        B, _ = self.build(
+            "v1", ["--with-prerequisites", "--reader-out", str(self.reader_pr)]
+        )
+        self.assert_current(B["build"], A["build"])
+        self.assert_views()
+        self.assertTrue((self.root / "story" / "prerequisites" / (R1 + ".json")).is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["prerequisites"]["enabled"], True)
+
+    def test_prerequisites_failure_isolation_tamper_and_repair(self):
+        A, _ = self.build("v1")
+        # 前置源缺失：staging 失败不影响 current/versions/staging。
+        src = self.reader_pr / "quest" / "prereq.json"
+        backup = src.read_bytes()
+        src.unlink()
+        try:
+            self.build(
+                "v2",
+                ["--with-prerequisites", "--reader-out", str(self.reader_pr)],
+                expect=1,
+            )
+        finally:
+            src.write_bytes(backup)
+        self.assertEqual(self.builds(), [A["build"]])
+        self.assertEqual(self.staging_left(), [])
+        self.assert_current(A["build"], None)
+        self.assert_views()
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # --mix 仅在带译文/选项包时有效（仅前置包时拒绝）。
+        self.build(
+            "v2",
+            [
+                "--with-prerequisites", "--reader-out", str(self.reader_pr),
+                "--mix", str(self.tmp),
+            ],
+            expect=1,
+        )
+
+        B, _ = self.build(
+            "v2", ["--with-prerequisites", "--reader-out", str(self.reader_pr)]
+        )
+        R2 = B["release"]
+        self.assert_current(B["build"], A["build"])
+        self.assert_views()
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 损坏当前版本前置包：verify 失败；回滚到完好 A 成功；activate 到坏 B 被拒绝。
+        pr_file = (
+            self.root / "versions" / B["build"] / "story" / "prerequisites"
+            / (R2 + ".json")
+        )
+        good_bytes = pr_file.read_bytes()
+        pr_file.write_text("{broken", encoding="utf-8")
+        data, _err = self.verify(expect=1)
+        self.assertFalse(data["ok"])
+        self.assertIn(
+            "前置", (data.get("target_error") or "") + (data.get("view_error") or "")
+        )
+        rb, _ = self.run_cmd("rollback")
+        self.assertEqual(rb["build"], A["build"])
+        self.assert_current(A["build"], B["build"])
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        rc, _, err = run_main(["activate", "--root", str(self.root), "--to", B["build"]])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("前置", err)
+        self.assert_current(A["build"], B["build"])
+        # 修复源并重建 v3 前置版本；篡改元数据统计 → verify 拒绝；恢复后正常。
+        pr_file.write_bytes(good_bytes)
+        C, _ = self.build(
+            "v3", ["--with-prerequisites", "--reader-out", str(self.reader_pr)]
+        )
+        R3 = C["release"]
+        self.assert_current(C["build"], A["build"])
+        self.assert_views()
+        meta_path = self.root / "versions" / C["build"] / "release.json"
+        good_meta = meta_path.read_bytes()
+        meta = json.loads(good_meta.decode("utf-8"))
+        meta["prerequisites"]["unknown"] += 1
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        data, _err = self.verify(expect=1)
+        self.assertFalse(data["ok"])
+        self.assertIn(
+            "前置", (data.get("target_error") or "") + (data.get("view_error") or "")
+        )
+        meta_path.write_bytes(good_meta)
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 篡改稳定视图中的 prerequisites 链接 → verify/activate 拒绝，repair 可修。
+        view_link = (
+            self.root / "versions" / C["build"] / "view" / "prerequisites"
+            / (R3 + ".json")
+        )
+        os.unlink(str(view_link))
+        os.symlink("../../does-not-exist", str(view_link))
+        data, _err = self.verify(expect=1)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["views_ok"])
+        self.assertIn("prerequisites", data.get("view_error") or "")
+        rp, _ = self.run_cmd("repair")
+        self.assertTrue(rp["ok"])
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertTrue(
+            (self.root / "story" / "prerequisites" / (R3 + ".json")).is_file()
+        )
 
 
 if __name__ == "__main__":

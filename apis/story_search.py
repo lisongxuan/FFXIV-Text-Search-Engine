@@ -20,6 +20,15 @@
              "items": [{"name": str, "lines": int, "quests": int}]}
         400/503 错误结构同上。
 
+    GET /api/story/appearances?speaker=完整名&page=1&chapter=可选章节ID
+        speaker 必填（折叠后完整名精确匹配；缺省/空白 400 missing_speaker）；chapter 可选；
+        page 从 1 开始，每页固定 20 条。每任务一行，按目录首次出场 bid 升序：
+        200 {"release": str, "version": str, "total": int, "page": int,
+             "items": [{"questId": int, "questName": str, "chapterId": int,
+                        "chapterTitle": str, "lines": int, "beat": int}]}
+        lines=该任务内该说话人的 kind3/8 合格行数（不去重）；beat=该任务按剧情顺序
+        第一句的零基 beat 下标；total=范围内出现该说话人的去重任务数。
+
     限定“只看已完成”模式（普通 GET 模式不变）：
         POST 同 URL（保留原 query 参数），Content-Type: application/json，
         body {"release": str, "questIds": [int, ...]}。
@@ -39,6 +48,9 @@
   * 角色档案仅统计 kind 3/8（对白/过场台词）且有明确说话人的已索引行，排除系统/占位
     说话人标签（见 is_excluded_character_name）；按折叠说话人名聚合，输出
     lines（行数，不去重）、quests（去重任务数）；排序固定为 lines 降序、name 升序。
+  * 角色出场（/api/story/appearances）同样只统计 kind3/8 且过滤系统/占位说话人；
+    给定完整名后按任务聚合：每任务一行，lines=该任务合格行数、beat=该任务最早合格行
+    的零基 beat 下标，按首次出场 bid 升序；chapter/完成集合在聚合与分页前过滤。
   * 索引与静态包 release 绑定；构建在 staging DB 中进行，校验后原子替换
     releases/<release>.sqlite，再原子切换 current.json；相同 release+内容重复构建幂等。
 
@@ -1434,6 +1446,145 @@ def run_characters(state: IndexState, params: Dict[str, Any], *,
     }
 
 
+def parse_appearances_params(args: Any, state: IndexState) -> Dict[str, Any]:
+    """解析 /api/story/appearances 参数：speaker 必填（完整名），chapter/page 同既有规则。"""
+    speaker_raw = args.get("speaker", "")
+    chapter_raw = args.get("chapter", "")
+    page_raw = args.get("page", "")
+    speaker_raw = "" if speaker_raw is None else str(speaker_raw)
+    chapter_raw = "" if chapter_raw is None else str(chapter_raw).strip()
+    page_raw = "" if page_raw is None else str(page_raw).strip()
+
+    if len(speaker_raw) > MAX_SPEAKER_CHARS:
+        raise ApiProblem(400, "speaker_too_long", f"speaker 最多 {MAX_SPEAKER_CHARS} 个字符")
+    speaker_folded = _fold_query_param(speaker_raw)
+    if not speaker_folded:
+        raise ApiProblem(400, "missing_speaker", "speaker 必填（角色完整名）")
+
+    chapter_id: Optional[int] = None
+    if chapter_raw:
+        if not _QUERY_INT_RE.fullmatch(chapter_raw):
+            raise ApiProblem(400, "bad_chapter", "chapter 必须是正整数章节 ID")
+        try:
+            chapter_id = int(chapter_raw)
+        except ValueError as exc:
+            raise ApiProblem(400, "bad_chapter", "chapter 必须是正整数章节 ID") from exc
+        if chapter_id not in state.chapters:
+            raise ApiProblem(400, "bad_chapter", f"未知章节 ID: {chapter_id}")
+
+    if page_raw == "":
+        page = 1
+    else:
+        if not _QUERY_INT_RE.fullmatch(page_raw):
+            raise ApiProblem(400, "bad_page", "page 必须是从 1 开始的整数")
+        try:
+            page = int(page_raw)
+        except ValueError as exc:
+            raise ApiProblem(400, "bad_page", f"page 必须在 1..{MAX_PAGE} 之间") from exc
+        if page < 1 or page > MAX_PAGE:
+            raise ApiProblem(400, "bad_page", f"page 必须在 1..{MAX_PAGE} 之间")
+
+    return {
+        "speaker_raw": speaker_raw,
+        "speaker_folded": speaker_folded,
+        "chapter_id": chapter_id,
+        "chapter_cord": state.chapters[chapter_id]["cord"] if chapter_id is not None else None,
+        "page": page,
+    }
+
+
+def run_appearances(state: IndexState, params: Dict[str, Any], *,
+                    allowed_qids: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+    """按任务聚合角色出场（每任务一行，按首次出场 bid 升序）。
+
+    严格先过滤再统计：kind3/8、说话人完整名折叠精确匹配、非系统/占位说话人、chapter、
+    限定完成集合（在 GROUP BY/COUNT/MIN 前过滤）；空完成集/无出场返回空，绝不回退全库。
+    """
+    speaker_raw = str(params.get("speaker_raw") or params["speaker_folded"])
+    speaker_folded = params["speaker_folded"]
+    chapter_cord = params["chapter_cord"]
+    page = params["page"]
+    allowed: Optional[Tuple[int, ...]] = (
+        None if allowed_qids is None else tuple(int(qid) for qid in allowed_qids)
+    )
+    if allowed is not None and not allowed:
+        return {"release": state.release, "version": state.version,
+                "total": 0, "page": page, "items": []}
+    # 与 /api/story/characters 使用同一系统/占位说话人过滤；被过滤的名字不出现在任何结果中。
+    if is_excluded_character_name(speaker_raw):
+        return {"release": state.release, "version": state.version,
+                "total": 0, "page": page, "items": []}
+    where = ["b.kind IN (?, ?)", "b.speaker_fold = ?"]
+    values: List[Any] = [int(CHARACTER_KINDS[0]), int(CHARACTER_KINDS[1]), speaker_folded]
+    if chapter_cord is not None:
+        where.append("b.cord = ?")
+        values.append(int(chapter_cord))
+    from_sql = "beats b"
+    if allowed is not None:
+        from_sql += f" JOIN temp.{PROGRESS_TEMP_TABLE} pq ON pq.qid = b.qid"
+    where_sql = " AND ".join(where)
+    group_sql = (
+        "SELECT b.qid AS qid, COUNT(*) AS lines, MIN(b.bid) AS first_bid "
+        "FROM " + from_sql + " WHERE " + where_sql
+        + " GROUP BY b.qid ORDER BY first_bid ASC"
+    )
+    try:
+        conn = _sqlite_connect_ro(state.db_path)
+    except sqlite3.Error as exc:
+        raise IndexUnavailable(f"索引无法打开: {exc}") from exc
+    try:
+        conn.row_factory = sqlite3.Row
+        if allowed is not None:
+            _install_progress_filter(conn, allowed)
+        rows = conn.execute(group_sql, values).fetchall()
+        total = len(rows)
+        offset = (page - 1) * PAGE_SIZE
+        items: List[Dict[str, Any]] = []
+        if offset < total:
+            page_rows = rows[offset:offset + PAGE_SIZE]
+            first_bids = [int(row["first_bid"]) for row in page_rows]
+            placeholders = ",".join("?" for _ in first_bids)
+            first_rows = conn.execute(
+                f"SELECT bid, qid, bi FROM beats WHERE bid IN ({placeholders})",
+                first_bids,
+            ).fetchall()
+            first_by_bid = {
+                int(r["bid"]): (int(r["qid"]), int(r["bi"])) for r in first_rows
+            }
+            for row in page_rows:
+                qid = int(row["qid"])
+                first_bid = int(row["first_bid"])
+                qinfo = state.quests.get(qid)
+                if qinfo is None:
+                    raise IndexUnavailable("索引任务引用不一致")
+                cid = int(qinfo["cid"])
+                cinfo = state.chapters.get(cid)
+                if cinfo is None:
+                    raise IndexUnavailable("索引章节引用不一致")
+                first = first_by_bid.get(first_bid)
+                if first is None or first[0] != qid:
+                    raise IndexUnavailable("索引任务/beat 引用不一致")
+                items.append({
+                    "questId": qid,
+                    "questName": qinfo["name"],
+                    "chapterId": cid,
+                    "chapterTitle": cinfo["title"],
+                    "lines": int(row["lines"]),
+                    "beat": int(first[1]),
+                })
+    except sqlite3.Error as exc:
+        raise IndexUnavailable(f"索引读取失败: {exc}") from exc
+    finally:
+        conn.close()
+    return {
+        "release": state.release,
+        "version": state.version,
+        "total": total,
+        "page": page,
+        "items": items,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Flask 应用
 # --------------------------------------------------------------------------- #
@@ -1535,6 +1686,18 @@ def create_app(index_dir: Optional[str | Path] = None,
             payload = run_characters(state, params, allowed_qids=allowed)
         else:
             payload = run_characters(state, params)
+        return jsonify(payload)
+
+    @app.route("/api/story/appearances", methods=["GET", "POST"])
+    def story_appearances():
+        state = manager.state()
+        params = parse_appearances_params(request.args, state)
+        if request.method == "POST":
+            body = _read_progress_body()
+            allowed = parse_progress_payload(body, state)
+            payload = run_appearances(state, params, allowed_qids=allowed)
+        else:
+            payload = run_appearances(state, params)
         return jsonify(payload)
 
     @app.get("/api/story/health")

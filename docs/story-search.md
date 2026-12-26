@@ -3,14 +3,15 @@
 本文档说明 2.0 剧情检索的**离线索引构建 CLI**与**独立 Flask WSGI 服务**。它读取
 task-5 导出的版本化剧情静态包（`story/manifest.json` + `story/<release>/catalog.json`
 + `story/<release>/quests/<id>.json`），生成独立的 SQLite 索引，并提供
-`GET /api/story/search`（`Explore.vue`）与 `GET /api/story/characters`（角色档案，
-`CharacterBrowser.vue`）给 2.0 前端使用；两者还支持“只看已完成”限定模式的同 URL POST
-`{release, questIds}`（见 §1.8）。服务不连接 MySQL、不联网、不依赖旧 `apis/app.py`。
+`GET /api/story/search`（`Explore.vue`）、`GET /api/story/characters`（角色档案，
+`CharacterBrowser.vue`）与 `GET /api/story/appearances`（按任务聚合的角色出场，
+`AppearanceList.vue`）给 2.0 前端使用；三者还支持“只看已完成”限定模式的同 URL POST
+`{release, questIds}`（见 §1.8/§1.9）。服务不连接 MySQL、不联网、不依赖旧 `apis/app.py`。
 
 | 文件 | 说明 |
 | --- | --- |
 | `apis/story_search.py` | 索引构建/校验/服务（唯一实现；标准库 + Flask） |
-| `apis/test_story_search.py` | 离线单元测试（合成静态包；`unittest`，共 37 项，含指针切换竞态/复用策略/损坏输入注入/角色档案过滤与章节分页/限定完成模式 POST 测试） |
+| `apis/test_story_search.py` | 离线单元测试（合成静态包；`unittest`，共 40 项，含指针切换竞态/复用策略/损坏输入注入/角色档案过滤与章节分页/角色出场聚合排序/限定完成模式 POST 测试） |
 | `docs/story-search.md` | 本文档（契约、操作、验收、限制） |
 
 运行测试/CLI 建议使用仓库自带虚拟环境（含 Flask 3.1）：
@@ -141,19 +142,20 @@ confirmed-placeholders-v1`：
 | ---: | --- | --- |
 | 400 | `missing_query` | `/search`：`q` 与 `speaker` 均未提供或折叠后为空 |
 | 400 | `q_too_long` | `/search`：`q` 原始长度 > 200 字符 |
-| 400 | `speaker_too_long` | `/search`：`speaker` 原始长度 > 100 字符 |
+| 400 | `speaker_too_long` | `/search`、`/appearances`：`speaker` 原始长度 > 100 字符 |
+| 400 | `missing_speaker` | `/appearances`：`speaker` 缺失或折叠后为空（`/search` 的 `missing_query` 不变） |
 | 400 | `name_too_long` | `/characters`：`name` 原始长度 > 100 字符（未 trim 计数；空/纯空白合法） |
-| 400 | `bad_page` | 两接口：`page` 非十进制正整数，或不在 1..1,000,000,000（超长数字串也不会 500，按 400 处理） |
-| 400 | `bad_chapter` | 两接口：`chapter` 非十进制正整数，或不在当前索引章节/分类篇中（含断号 190、10012）；`/characters` 可单独使用 `chapter` |
+| 400 | `bad_page` | 三接口：`page` 非十进制正整数，或不在 1..1,000,000,000（超长数字串也不会 500，按 400 处理） |
+| 400 | `bad_chapter` | 三接口：`chapter` 非十进制正整数，或不在当前索引章节/分类篇中（含断号 190、10012）；`/characters` 可单独使用 `chapter`；`/appearances` 仍必须有 `speaker` |
 | 400 | `bad_body` | POST 限定模式：空 body / 非法 UTF-8 JSON / JSON 非对象 |
 | 400 | `bad_release` | POST 限定模式：body 的 `release` 缺失、非字符串、空、超 128 字符或非法格式 |
 | 409 | `stale_release` | POST 限定模式：`release` 为合法字符串但不等于当前索引 release（过期/不匹配；空 questIds 也拒绝；绝不回退全库） |
 | 400 | `bad_quest_ids` | POST 限定模式：`questIds` 缺失/非数组；元素为 bool、浮点、字符串、≤0、>2^53-1（非安全整数）或当前 release 不存在的任务 ID（重复合法 ID 允许并去重） |
 | 413 | `payload_too_large` | POST 限定模式：body 超过 1 MiB（5,215 个 ID 约 36 KB，可正常） |
 | 415 | `unsupported_media_type` | POST 限定模式：Content-Type 不是 application/json |
-| 404 | `not_found` | 非 `/api/story/search`、`/api/story/characters` 等 `/api/` 路径（`/api/` 下返回 JSON） |
+| 404 | `not_found` | 非 `/api/story/search`、`/api/story/characters`、`/api/story/appearances` 等 `/api/` 路径（`/api/` 下返回 JSON） |
 | 405 | `method_not_allowed` | 非 GET/POST/OPTIONS（`/api/` 下返回 JSON；`/api/story/health` 仍只 GET） |
-| 503 | `index_unavailable` | 两接口：索引缺失/损坏/current.json 非法/sha256 不匹配/索引 meta 或结构损坏/加载期间指针持续变化/加载失败 |
+| 503 | `index_unavailable` | 三接口：索引缺失/损坏/current.json 非法/sha256 不匹配/索引 meta 或结构损坏/加载期间指针持续变化/加载失败 |
 | 500 | `internal_error` | 未预期异常（服务端日志记录堆栈；响应不泄露细节） |
 
 说明：
@@ -295,6 +297,75 @@ Content-Type: application/json
   → 4 条、`q=水晶` → 0 条、`speaker=隆沃尔德` → 20 条；characters → 仅
   `{隆沃尔德,20,1}`；`questIds:[65637,65638]` → characters `[{隆沃尔德,23,2},{贾可,20,1}]`；
   全 5,215 个 ID 时结果与 GET 逐字节一致。
+
+### 1.9 角色出场（按任务聚合）：`GET/POST /api/story/appearances`
+
+```http
+GET /api/story/appearances?speaker=完整名&page=1&chapter=可选章节ID
+```
+
+给定一个**完整角色名**，返回该角色出场的任务列表（每任务一行），按该任务**首次出场
+bid 升序**（即目录/剧情顺序：`catalog.chapters` → 任务 → beat；不是按 questId、章节号、
+行数或名字重排），用于角色档案的“出场任务”翻阅与精确跳读。
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `speaker` | **是** | 完整角色名；与 `/search?speaker=` 相同的 `fold_text` 折叠（去首尾空白、Unicode 空白折叠、小写）后做**完整名精确匹配**；不做子串/别名/标签清洗。缺省、空串或纯空白 → 400 `missing_speaker`；原始长度 > 100 字符 → 400 `speaker_too_long`。 |
+| `chapter` | 否 | 精确限定章节/分类篇 ID（规则同其它接口：必须存在；空串视为未提供）；只统计该章节内该角色的任务/行。 |
+| `page` | 否 | 从 1 开始，默认 1，上限 `1_000_000_000`；每页固定 **20** 条；非法/越界 400 `bad_page`；超出末页 200 `items=[]`、`total` 不变、`page` 回显。未知查询参数忽略，重复参数取第一个值。 |
+
+成功响应 `200 application/json; charset=utf-8`，字段固定且顺序如下：
+
+```json
+{
+  "release": "2026-10-06-0000-0000-e110787316f16da030b7",
+  "version": "2026.10.06.0000.0000",
+  "total": 4,
+  "page": 1,
+  "items": [
+    {"questId": 65637, "questName": "如何加入双剑师行会",
+     "chapterId": 69, "chapterTitle": "双剑师任务", "lines": 20, "beat": 4}
+  ]
+}
+```
+
+统计与过滤口径（**严格先过滤再聚合/分页**）：
+
+- 只统计已索引的 **kind 3（对白）/ kind 8（过场台词）** 行；kind 0/1/2/5 等不计入
+  （即使人工数据中这些 kind 带了 speaker）；空文本/已确认占位文本的 beat 已在建索引时
+  排除，不参与行数或首句定位。
+- `speaker` 按 `speaker_fold` 精确匹配（与角色档案/搜索同一折叠函数）；不匹配正文。
+  系统/占位/旁白说话人（与 `/characters` 同一 `is_excluded_character_name` 过滤：
+  方形通用系统、`SYSTEM*`、`*_NONE_VOICE`、`ANNOUNCE`、`MYSTERYVOICE`、`旁白`、
+  `*NARRATION`、`NAME_000_000` 占位 ID、空/纯符号等）→ 200 `total=0, items=[]`，不泄漏；
+  未知角色/无出场同样 200 `total=0`。
+- 每任务最多一行：`lines` = 该任务内该说话人的合格 kind3/8 行数（**不去重**）；
+  `beat` = 该任务内按剧情顺序**第一句**合格行的零基 beat 下标（即该任务内
+  `MIN(b.bid)` 对应行的 `bi`；kind3/kind8 均可，不一定是 kind2 题干）。
+- `questName` / `chapterId` / `chapterTitle` 来自索引绑定的 `quests`/`chapters`；
+  `total` = 范围内该角色出场的**去重任务数**（不是行数）；`1 <= lines`、`0 <= beat`。
+- 排序：`MIN(b.bid)` 升序；`bid` 是索引构建时的全局剧情顺序（章节顺序 → 任务顺序 →
+  beat 顺序），因此跨章节时较早章节的任务排在前面，即使其 questId 更大或行数更少。
+- `chapter` 过滤在 `GROUP BY`/`COUNT`/`MIN` 之前生效；未完成/未知章节按 §1.6 返回 400。
+
+限定“只看已完成”模式：与 §1.8 完全相同的同 URL POST、query 保留、body
+`{release, questIds}`、错误码/状态码与校验顺序：
+
+```http
+POST /api/story/appearances?speaker=贾可&chapter=69&page=1
+Content-Type: application/json
+
+{"release":"2026-10-06-0000-0000-e110787316f16da030b7","questIds":[65637,65638,65646]}
+```
+
+- 完成集合在 `GROUP BY b.qid` / `COUNT(*)` / `MIN(b.bid)` / 分页之前通过连接私有
+  `TEMP TABLE progress_qids` JOIN 过滤；`lines`/`beat`/`total` 均只基于 `questIds`
+  内任务；`questIds:[]` → 200 `{total:0,page:回显,items:[]}`；过期 release →
+  409 `stale_release`；非法/未知 ID → 400 `bad_quest_ids`；非 JSON/坏 body → 415/400；
+  空 body/非对象 → 400；超 1 MiB → 413；任何错误/空集**绝不回退全库**。重复合法 ID
+  允许并去重、顺序无关、支持 ≥5,215 IDs；`speaker` 仍必填。
+- `/search`、`/characters`、health 与旧协议完全不变；`missing_speaker` 只用于
+  `/appearances`。CORS/OPTIONS/PUT 405 与其它端点相同。
 
 ---
 
@@ -469,7 +540,7 @@ apis/.venv/bin/python apis/story_search.py verify \
 | 首次构建耗时 | 约 15.4 s（build 内部）/ 17.2 s（含进程启动）；热缓存重建约 11.8 s，输出字节/SHA-256 完全一致 |
 | 重复构建 | `reused=true`，`pointer_changed=false`，指针字节不变 |
 | `verify --story` | `ok=true`，`bound_to_story=true` |
-| 单元测试 | 当时 `Ran 28 tests ... OK`（2026-12-26 角色档案 6 项 + 限定完成模式 3 项后共 37 项，见 §3.1/§3.2；早期新增：指针切换竞态重试/持续切换有界且不缓存失败、复用需匹配 builder/policy、损坏 catalog/任务文件/meta 的友好错误） |
+| 单元测试 | 当时 `Ran 28 tests ... OK`（后续新增角色档案 6 项 + 限定完成模式 3 项 + 角色出场 3 项后共 40 项，见 §3.1/§3.2/§3.3；早期新增：指针切换竞态重试/持续切换有界且不缓存失败、复用需匹配 builder/policy、损坏 catalog/任务文件/meta 的友好错误） |
 
 全量映射校验（直接读索引 DB 与 `/tmp/ffxiv-v2-story` 全部任务 JSON 对比）：
 
@@ -585,7 +656,7 @@ task-40 再加限定完成模式 3 项后共 37 项（见 §3.2）。真实回�
 仍使用现有只读索引 `/tmp/ffxiv-v2-index`（release `2026-10-06-0000-0000-e110787316f16da030b7`，
 5,215 个任务 ID；**索引未重建、未改 schema/current.json；sha256 `1cc634c8…4263f` 与 mtime
 前后一致**）；普通 GET、`/api/story/search` 原 28 项与角色档案 6 项保持通过；全部测试 37 项
-通过。真实 POST 验收（`/tmp/task40-acceptance.txt`）：
+通过（task-57 后共 40 项）。真实 POST 验收（`/tmp/task40-acceptance.txt`）：
 
 **任务子集/空集/多任务示例**
 
@@ -664,8 +735,66 @@ task-40 再加限定完成模式 3 项后共 37 项（见 §3.2）。真实回�
 （最多 8 组，release 切换自动失效），因此翻页/重复请求 ~0.3–2 ms；带 `chapter` 且走
 `ix_beats_cord` 的过滤可低至 ~1.7 ms 首次。空集合不查库。索引只读、不重建、不落盘。
 测试：`apis/.venv/bin/python -m unittest apis/test_story_search.py` → **Ran 37 tests ... OK**
-（原 37 = 34 + 3 项限定模式：search 过滤/计数/分页前过滤、POST 错误矩阵/不回退/OPTIONS CORS、
-characters 聚合前过滤/分页/缓存隔离）。
+（task-44 时；原 37 = 34 + 3 项限定模式：search 过滤/计数/分页前过滤、POST 错误矩阵/不回退/
+OPTIONS CORS、characters 聚合前过滤/分页/缓存隔离；task-57 新增角色出场后共 40 项，见 §3.3）。
+
+### 3.3 角色出场验收（`/api/story/appearances`，2026-12-26）
+
+仍使用只读现有 `/tmp/ffxiv-v2-index`（release `2026-10-06-0000-0000-e110787316f16da030b7`，
+**未重建索引、未改 schema/current.json；sha256 `1cc634c8…4263f` 与 mtime 前后一致**）；
+旧 `/search`、`/characters` 与限定模式协议完全未改。真实实测（原始输出
+`/tmp/task57-acceptance.txt`）：
+
+| 请求 | 结果（真实值） |
+| --- | --- |
+| `speaker=隆沃尔德` | total **4**：`65637/如何加入双剑师行会/69/双剑师任务/lines20/beat4`、`65638/悄然声息的双剑师/69/3/3`、`65690/黑市商人之死/69/2/14`、`65859/辗转于商会间/10006/黑衣森林支线任务/5/6`；page2 `items=[]` |
+| `speaker=隆沃尔德&chapter=69` | total **3**（65637、65638、65690）；sum_lines 25 |
+| `speaker=阿尔菲诺` | total **533**；page1 首 4：`66047/英雄之卵/2/重生之境2/382/10`、`66282/从森林归来/2/7/12`、`66054/远方来客/4/40/3`、`66460/冷淡的前哨/4/4/13`；page2 首 4：`66711/5/20/31`、`69410/5/21/7`、`69411/5/3/4`、`69412/5/3/7`；page27 13 条；sum_lines 6643 |
+| `speaker=阿尔菲诺&chapter=2` | total **2**（66047 382/10、66282 7/12）；`&chapter=5` total **22**（首 66672 4/15、66711 20/31、69410 21/7、69411 3/4、69412 3/7）；`&chapter=69`/`chapter=1` total 0 |
+| `speaker=贾可` | total **21**；page1 首 4：`65638/69/20/6`、`65640/双剑于手/69/9/2`、`65646/破烂粉碎团/69/33/4`、`65662/中饱私腹/69/28/2`；page2 `69500/金碟游乐场的接待员/10001/军队任务/6/55`；`&chapter=69` total **10**；sum_lines 462 |
+| `speaker=雅·修特拉` | total **311**（首 `66079/海词石窟的潜伏者/1/重生之境1/124/3`）；sum_lines 3128 |
+| 未知/系统/占位 | `不存在的人`、`方形通用系统`、`SYSTEM`、`MYSTERYVOICE`、`旁白`、`%`、`_`、SQL 片段 → 200 `total=0, items=[]`；`speaker=`/缺省/仅 chapter → 400 `missing_speaker`；101 字符 → `speaker_too_long`；`chapter=abc/999999`→`bad_chapter`；`page=0/5000位数字`→`bad_page` |
+| 限定 POST `[65637]` | 隆沃尔德 total1 `65637/20/4`；阿尔菲诺 total0；贾可 total0；`&chapter=69` 隆沃尔德 1、贾可 0 |
+| 限定 POST `[65637,65638]` | 隆沃尔德 total2（`65637/20/4`、`65638/3/3`）；贾可 total1（`65638/20/6`）；阿尔菲诺 total0 |
+| 限定 POST `[65637,65646]` | 隆沃尔德 total1（65637）；贾可 total1（`65646/33/4`）；阿尔菲诺 0 |
+| 限定 POST `[65637,65638,65646]` | 隆沃尔德 2（65637,65638）；贾可 2（65638,65646）；阿尔菲诺 0 |
+| 限定 POST `[]` | 200 `{total:0,page:回显,items:[]}`；全 5,215 IDs POST 与 GET 逐项一致（阿尔菲诺 533/贾可 21/隆沃尔德 4，page1/page2） |
+
+全量遍历与直接 SQL/角色档案交叉核对：
+- 阿尔菲诺 533 任务 / sum_lines 6643；贾可 21 / 462；隆沃尔德 4 / 30；雅·修特拉 311 /
+  3128——每个任务的 `questId/questName/chapterId/chapterTitle/lines/beat` 与直接 SQL
+  （`GROUP BY qid`、`COUNT(*)`、`MIN(bid)` 对应 `bi`，按 `MIN(bid)` 升序）**逐项一致**，
+  且 `sum_lines` 与 `/api/story/characters` 的 `lines`、任务数与 `quests` 完全一致。
+- chapter 过滤：`隆沃尔德&69`（3/25 行）、`贾可&69`（10/313 行）、`阿尔菲诺&2`（2/389 行）、
+  `阿尔菲诺&5`（22/275 行）均与直接 SQL 逐项一致；`chapter=2` 只含该章任务。
+- 输入/错误：`text/plain` → 415；坏 JSON/空 body → 400 `bad_body`；`release=OLD` →
+  409 `stale_release`（含空数组）；未知/布尔/浮点/`999999` ID → 400 `bad_quest_ids`；
+  缺 speaker → 400 `missing_speaker`；`page=0`/`chapter=abc` → 400；缺失索引临时目录 →
+  503 `index_unavailable`；PUT → 405；OPTIONS → 200 + CORS 头；错误后 GET 仍正常
+  （未回退/未污染）。
+
+真实性能（只读 80.4 MB 索引，Flask `test_client`；状态已加载后）：
+
+| 请求 | 延迟（p50 / p95 / max） |
+| --- | ---: |
+| GET `speaker=阿尔菲诺` page1 | 9.47 / 13.13 / 15.92 ms |
+| GET `speaker=阿尔菲诺` page27 | 9.16 / 10.27 / 10.53 ms |
+| GET `speaker=阿尔菲诺&chapter=5` | 5.99 / 8.61 / 10.95 ms |
+| GET `speaker=隆沃尔德` | 1.19 / 2.12 / 3.88 ms |
+| GET `speaker=贾可` page2 | 1.50 / 1.89 / 2.01 ms |
+| POST 全 5,215 IDs `speaker=阿尔菲诺` page1 | 19.80 / 25.38 / 28.63 ms |
+| POST chapter 69 的 11 个 ID `speaker=贾可` | 1.37 / 1.90 / 2.25 ms |
+| POST 空 `questIds` `speaker=阿尔菲诺` | 0.47 / 0.51 / 0.77 ms |
+| 全新 app 首个 GET `阿尔菲诺`（含索引加载/sha 校验） | 约 206.8 ms（一次性）；先 `/health` 加载后首个约 8.6 ms |
+
+实现：`/appearances` 使用 `beats.speaker_fold = ?` 现有索引 `ix_beats_speaker`，按 qid
+`GROUP BY` 取 `COUNT(*)`/`MIN(b.bid)` 并按 `MIN(b.bid)` 升序；仅对当前页 ≤20 行回查
+`beats.bid` 取 `bi`；`chapter` 用 `cord` 索引条件；限定模式在查询前装入 `TEMP TABLE
+progress_qids` 并 JOIN，过滤先于聚合/分页；空集合不查库；无新状态/缓存/索引变更。
+测试：`apis/.venv/bin/python -m unittest apis/test_story_search.py` → **Ran 40 tests ... OK**
+（task-57 新增 `AppearanceApiTests` 3 项：GET 排序/行数/首句/章节/分页、speaker 折叠/过滤/
+输入错误/响应头、限定模式过滤/聚合/分页/全量等价；并把 appearances 纳入共享 POST 错误矩阵
+与 query 错误覆盖）。
 
 ---
 
@@ -697,6 +826,8 @@ curl -s 'http://127.0.0.1:8787/api/story/search?q=%E6%B0%B4%E6%99%B6&speaker=%E9
 curl -s 'http://127.0.0.1:8787/api/story/search?speaker=%E9%98%BF%E5%B0%94%E8%8F%B2%E8%AF%BA&page=333'
 curl -s 'http://127.0.0.1:8787/api/story/characters?name=%E9%98%BF%E5%B0%94%E8%8F%B2%E8%AF%BA&page=1'
 curl -s 'http://127.0.0.1:8787/api/story/characters?chapter=69&page=1'
+curl -s 'http://127.0.0.1:8787/api/story/appearances?speaker=%E9%9A%86%E6%B2%83%E5%B0%94%E5%BE%B7&page=1'
+curl -s 'http://127.0.0.1:8787/api/story/appearances?speaker=%E9%98%BF%E5%B0%94%E8%8F%B2%E8%AF%BA&chapter=5&page=1'
 # 限定“只看已完成”：同 URL POST JSON（release 用当前索引 manifest.release；questIds 为已完成任务）
 curl -s -X POST 'http://127.0.0.1:8787/api/story/search?q=%E5%8F%8C%E5%89%91%E5%B8%88&page=1' \
   -H 'Content-Type: application/json' \
@@ -707,15 +838,19 @@ curl -s -X POST 'http://127.0.0.1:8787/api/story/characters?chapter=69' \
 curl -s -X POST 'http://127.0.0.1:8787/api/story/characters' \
   -H 'Content-Type: application/json' \
   --data '{"release":"2026-10-06-0000-0000-e110787316f16da030b7","questIds":[]}'
+curl -s -X POST 'http://127.0.0.1:8787/api/story/appearances?speaker=%E8%B4%BE%E5%8F%AF&chapter=69&page=1' \
+  -H 'Content-Type: application/json' \
+  --data '{"release":"2026-10-06-0000-0000-e110787316f16da030b7","questIds":[65637,65638,65646]}'
 curl -s 'http://127.0.0.1:8787/api/story/health'
 ```
 
 4. 前端联调（`Explore.vue` 默认请求同源 `/api/story/search`；无 nginx 反代时用
    `VITE_STORY_API` 直连本地服务；`CharacterBrowser.vue` 默认请求同源
    `/api/story/characters`，用 nginx 反代 `/api/story/` 时两者一起覆盖；若本地 mock/代理
-   只转发 `/api/story/search`，需把 `/api/story/characters`（及 health）一并转发到 8787；
+   只转发 `/api/story/search`，需把 `/api/story/characters`、`/api/story/appearances`（及 health）
+   一并转发到 8787；
    限定模式 POST 需透传 query、请求体与 `Content-Type: application/json`，本地 mock 模式
-   也要按 `questIds` 过滤两个端点）：
+   也要按 `questIds` 过滤三个端点）：
 
 ```bash
 cd FFXIV-Text-Search-Engine/frontend
@@ -737,6 +872,12 @@ VITE_STORY_API=http://127.0.0.1:8787/api/story/search npm run dev
      翻页/超页/非法 `page`/`chapter`/`name` 与 503 错误态正常；系统/占位标签
      （方形通用系统、SYSTEM_*、MYSTERYVOICE 等）不出现在角色列表；点击角色可设置
      `speaker` 精确筛选已有搜索；
+   - 角色出场：`GET /api/story/appearances?speaker=隆沃尔德` → total 4（65637 `20/4` 等，
+     按首次出场 bid 升序）；`speaker=阿尔菲诺` → 533 任务（27 页，page27 13 条，
+     `chapter=5` 22 条）；`speaker=贾可` → 21（`chapter=69` 10）；未知/系统说话人 → 空；
+     缺 speaker → 400 `missing_speaker`；`beat` 指向首句零基位置、`lines` 为该任务行数；
+     限定 POST `[65637]` 隆沃尔德 1 项/阿尔菲诺 0；`[65637,65638]` 隆沃尔德 2 项/
+     贾可 1 项；`[]` → 200 空；全 5,215 IDs 与 GET 一致；409/400/415/413 与其它端点一致；
    - 限定“只看已完成”（同 URL POST，保留 q/speaker/chapter/name/page）：
      `{release:当前release, questIds:[65637]}` 时 `q=双剑师` 10 条、`speaker=隆沃尔德`
      20 条、`q=水晶` 0 条，characters 仅隆沃尔德 `20/1`；`[65637,65638]` 时 search
@@ -774,6 +915,12 @@ VITE_STORY_API=http://127.0.0.1:8787/api/story/search npm run dev
   聚合，外加索引加载/校验；之后 <1 ms）；首次请求冷启动较长，纯 `/search` 部署可先
   `/health` 或先搜索预热。`chapter` 查询每次走 DB 聚合约 2–3 ms；缓存随 release 切换
   自动失效，不落盘、不修改索引。
+- **角色出场口径**：`/appearances` 按请求的完整 `speaker` 精确匹配（折叠后），不做别名/
+  子串/标签清洗；系统/占位/旁白说话人过滤与 `/characters` 同一函数，命中时返回空（200
+  total=0）而不泄漏；只统计 kind3/8、已索引行（空/占位文本已排除），`lines` 不去重；
+  `beat` 为该任务首次合格台词的零基下标；排序按 `MIN(b.bid)`（目录/剧情顺序），不是
+  questId/章节/名字；`chapter` 只做精确限定，仍不代表防剧透进度。无独立缓存/索引变更；
+  `speaker=阿尔菲诺` 约 9–13 ms（533 任务）、全 5,215 IDs POST 约 20–25 ms；空集 ~0.5 ms。
 - **限定“只看已完成”模式**：后端只按请求体 `release+questIds` 做无状态过滤，不保存
   用户进度（进度由前端 `progress.ts` 本机保存）；`release` 必须与当前索引一致，过期请
   重载目录后重发 POST，不提供跨 release 自动映射/迁移；`questIds` 必须属于当前索引

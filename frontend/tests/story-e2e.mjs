@@ -9,6 +9,7 @@
  *   node frontend/tests/story-e2e.mjs --base-url URL     # 直接测已有站点（不临时构建、不启本地服务）
  *   node frontend/tests/story-e2e.mjs --real-api --round2 # 追加二轮回归（角色/收藏/设置/存储降级/键盘导航）
  *   node frontend/tests/story-e2e.mjs --real-api --round3 # 全量：基线 + 二轮 + 三轮（只看已完成范围隔离 + 65637 选项）
+ *   node frontend/tests/story-e2e.mjs --real-api --round4 # 全量：基线 + 二轮 + 三轮 + 四轮（角色出场/进度管理/前置/限定/移动键盘）
  *
  * 原则：
  *  - 只在系统临时目录临时构建，不修改仓库 dist / 源码 / 线上；
@@ -23,6 +24,7 @@ import net from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { spawn, spawnSync } from 'node:child_process'
+import { runRound4 } from './story-e2e-round4.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const FRONTEND_DIR = path.resolve(__dirname, '..')
@@ -33,6 +35,7 @@ const DEFAULT_INDEX_DIR = process.env.STORY_INDEX_DIR || '/tmp/ffxiv-v2-index'
 const QUERY = '雪绒花商会'
 const SEARCH_PATH = process.env.E2E_STORY_SEARCH_PATH || '/api/story/search'
 const CHARACTERS_PATH = process.env.E2E_STORY_CHARACTERS_PATH || '/api/story/characters'
+const APPEARANCES_PATH = process.env.E2E_STORY_APPEARANCES_PATH || '/api/story/appearances'
 
 let TOTAL_SECTIONS = 3
 
@@ -52,7 +55,10 @@ function parseArgs(argv) {
     round2Only: false,
     round3: false,
     round3Only: false,
+    round4: false,
+    round4Only: false,
     choicesDir: process.env.STORY_CHOICES_DIR || '/tmp/ffxiv-v2-choices',
+    prereqsDir: process.env.STORY_PREREQUISITES_DIR || '',
     keepTemp: false,
     help: false,
     widths: [360, 390, 768, 1440],
@@ -87,7 +93,17 @@ function parseArgs(argv) {
       opts.round3 = true
       opts.round3Only = true
     }
+    else if (arg === '--round4') {
+      opts.round4 = true
+      opts.round3 = true
+      opts.round2 = true
+    }
+    else if (arg === '--round4-only') {
+      opts.round4 = true
+      opts.round4Only = true
+    }
     else if (arg === '--choices-dir') opts.choicesDir = next()
+    else if (arg === '--prereqs-dir') opts.prereqsDir = next()
     else if (arg === '--keep-temp') opts.keepTemp = true
     else if (arg === '--widths') {
       opts.widths = next()
@@ -118,7 +134,10 @@ function printHelp() {
   --round2-only           只跑二轮回归（自动包含 --round2；用于并行开发时快速迭代，全量验收请用 --real-api --round2）
   --round3                全量验收：基线 + 二轮 + 三轮（只看已完成范围隔离、65637 原始选项）
   --round3-only           只跑三轮回归（用于 task-38~42 并行开发时快速迭代；全量验收请用 --real-api --round3）
+  --round4                全量验收：基线 + 二轮 + 三轮 + 四轮（角色出场与精确跳读、进度管理批量预览/撤销、前置建议与同名分支、限定隔离、移动键盘）
+  --round4-only           只跑四轮回归（第三迭代开发/定位；全量验收请用 --real-api --round4）
   --choices-dir DIR       三轮选项包目录（默认 ${process.env.STORY_CHOICES_DIR || '/tmp/ffxiv-v2-choices'}；映射到 <base>/story/choices/*）
+  --prereqs-dir DIR       四轮前置包叠加目录（默认 ${process.env.STORY_PREREQUISITES_DIR || '仅 <story-dir>/prerequisites'}；映射到 <base>/story/prerequisites/*）
   --keep-temp             保留临时构建目录用于排查
   -h, --help              显示帮助
 
@@ -127,9 +146,11 @@ function printHelp() {
   E2E_CHROMIUM_PATH       Chromium 可执行文件路径（默认查找 ~/.cache/ms-playwright）
   E2E_ALLOW_ORIGINS       额外允许的本地源（逗号分隔；默认仅允许测试源，其余外网一律拦截）
   E2E_BASE_URL / E2E_API_UPSTREAM / STORY_PKG / STORY_INDEX_DIR / E2E_SHOTS_DIR 同对应参数
-  E2E_STORY_SEARCH_PATH / E2E_STORY_CHARACTERS_PATH  覆盖 /api/story/search 与 /api/story/characters 路径
+  E2E_STORY_SEARCH_PATH / E2E_STORY_CHARACTERS_PATH / E2E_STORY_APPEARANCES_PATH  覆盖 /api/story/search、/api/story/characters、/api/story/appearances 路径
   STORY_CHOICES_DIR       同 --choices-dir
+  STORY_PREREQUISITES_DIR 同 --prereqs-dir
   E2E_ROUND3_STAGES       调试用：仅跑三轮指定阶段（逗号分隔：api,gate,home,explore,reader,choices,storage,race,favstats,release,clear）
+  E2E_ROUND4_STAGES       调试用：仅跑四轮指定阶段（逗号分隔：api,prereqs,appearances,manager,scope,mobile,reader）
 `)
 }
 
@@ -643,7 +664,88 @@ function runMockCharacters(index, url, res, restricted = null) {
   })
 }
 
-async function startLocalServer({ distDir, storyDir, upstreamBase, mockIndex, legacyFixture, choicesDir }) {
+function runMockAppearances(index, url, res, restricted = null) {
+  const speakerRaw = url.searchParams.get('speaker') || ''
+  const speakerTrimmed = speakerRaw.trim()
+  if (!speakerTrimmed) {
+    sendJson(res, 400, { message: 'speaker 必填（角色完整名）', code: 'missing_speaker' })
+    return
+  }
+  if (Array.from(speakerRaw).length > 100) {
+    sendJson(res, 400, { message: 'speaker 最多 100 个字符', code: 'speaker_too_long' })
+    return
+  }
+  const speakerFolded = foldCharacterName(speakerTrimmed)
+  if (isExcludedMockCharacterName(speakerTrimmed)) {
+    sendJson(res, 200, {
+      release: index.manifest.release,
+      version: index.manifest.version,
+      total: 0,
+      page: 1,
+      items: [],
+    })
+    return
+  }
+  const chapterRaw = (url.searchParams.get('chapter') || '').trim()
+  let chapter = null
+  if (chapterRaw) {
+    if (!/^\d+$/.test(chapterRaw) || Number(chapterRaw) < 1) {
+      sendJson(res, 400, { message: 'chapter 必须是正整数章节 ID', code: 'bad_chapter' })
+      return
+    }
+    chapter = Number(chapterRaw)
+    if (!index.catalog.chapters.some((item) => item.id === chapter)) {
+      sendJson(res, 400, { message: `未知章节 ID: ${chapter}`, code: 'bad_chapter' })
+      return
+    }
+  }
+  const pageRaw = (url.searchParams.get('page') || '').trim()
+  let page = 1
+  if (pageRaw) {
+    if (!/^\d+$/.test(pageRaw) || Number(pageRaw) < 1 || Number(pageRaw) > 1_000_000_000) {
+      sendJson(res, 400, { message: 'page 必须是从 1 开始的整数', code: 'bad_page' })
+      return
+    }
+    page = Number(pageRaw)
+  }
+  const questIdSet = restricted ? restricted.questIdSet : null
+  const rows = new Map()
+  for (const item of index.items) {
+    if (questIdSet && !questIdSet.has(item.questId)) continue
+    if (chapter !== null && item.chapterId !== chapter) continue
+    if (item.kind !== 3 && item.kind !== 8) continue
+    const speaker = typeof item.speaker === 'string' ? item.speaker.trim() : ''
+    if (!speaker || isExcludedMockCharacterName(speaker)) continue
+    if (foldCharacterName(speaker) !== speakerFolded) continue
+    if (typeof item.text === 'string' && !item.text.trim()) continue
+    let row = rows.get(item.questId)
+    if (!row) {
+      row = {
+        questId: item.questId,
+        questName: item.questName || '',
+        chapterId: item.chapterId,
+        chapterTitle: item.chapterTitle || '',
+        lines: 0,
+        beat: item.beat,
+      }
+      rows.set(item.questId, row)
+    }
+    row.lines += 1
+    if (item.beat < row.beat) row.beat = item.beat
+  }
+  const all = [...rows.values()]
+  const total = all.length
+  const offset = (page - 1) * 20
+  sendJson(res, 200, {
+    release: index.manifest.release,
+    version: index.manifest.version,
+    total,
+    page,
+    items: all.slice(offset, offset + 20),
+  })
+}
+
+async function startLocalServer({ distDir, storyDir, upstreamBase, mockIndex, legacyFixture, choicesDir, prereqsDir }) {
   const hasStoryDir = fs.existsSync(path.join(storyDir, 'manifest.json'))
   const server = http.createServer(async (req, res) => {
     try {
@@ -655,7 +757,12 @@ async function startLocalServer({ distDir, storyDir, upstreamBase, mockIndex, le
         rawBody = await readRequestBody(req)
       }
 
-      if (pathname === SEARCH_PATH || pathname === CHARACTERS_PATH || pathname === '/api/story/health') {
+      if (
+        pathname === SEARCH_PATH ||
+        pathname === CHARACTERS_PATH ||
+        pathname === APPEARANCES_PATH ||
+        pathname === '/api/story/health'
+      ) {
         if (upstreamBase) {
           await proxyStoryApi(upstreamBase, req.url, method, rawBody, req.headers['content-type'], res)
           return
@@ -727,6 +834,31 @@ async function startLocalServer({ distDir, storyDir, upstreamBase, mockIndex, le
           sendJson(res, 503, { message: 'no story characters backend configured' })
           return
         }
+        if (pathname === APPEARANCES_PATH) {
+          if (method === 'POST') {
+            if (!mockIndex) {
+              sendJson(res, 503, { message: 'no story appearances backend configured' })
+              return
+            }
+            const parsed = parseRestrictedRequest(rawBody, req.headers['content-type'], mockIndex)
+            if (parsed.error) {
+              sendJson(res, parsed.error.status, { message: parsed.error.message, code: parsed.error.code })
+              return
+            }
+            runMockAppearances(mockIndex, url, res, parsed)
+            return
+          }
+          if (method !== 'GET') {
+            sendJson(res, 405, { message: '方法不允许', code: 'method_not_allowed' })
+            return
+          }
+          if (mockIndex) {
+            runMockAppearances(mockIndex, url, res, null)
+            return
+          }
+          sendJson(res, 503, { message: 'no story appearances backend configured' })
+          return
+        }
       }
 
       if (pathname.startsWith('/api/')) {
@@ -773,6 +905,22 @@ async function startLocalServer({ distDir, storyDir, upstreamBase, mockIndex, le
         }
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
         res.end('choices not found')
+        return
+      }
+
+      if (pathname.startsWith('/story/prerequisites/')) {
+        const rel = pathname.slice('/story/prerequisites/'.length)
+        const candidates = []
+        if (prereqsDir) candidates.push(safeJoin(prereqsDir, rel))
+        if (hasStoryDir) candidates.push(safeJoin(storyDir, pathname.slice('/story/'.length)))
+        for (const file of candidates) {
+          if (file && fs.existsSync(file) && fs.statSync(file).isFile()) {
+            serveFile(res, file, { cache: 'no-store' })
+            return
+          }
+        }
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('prerequisites not found')
         return
       }
 
@@ -7745,13 +7893,81 @@ async function runRound3(browser) {
 /* 入口                                                                        */
 /* ========================================================================== */
 
+function buildRound4Context(browser) {
+  return {
+    browser,
+    baseUrl,
+    shotsDir,
+    storyApiIsReal,
+    legacyAvailable,
+    legacyAllowance,
+    sectionIndex: TOTAL_SECTIONS,
+    totalSections: TOTAL_SECTIONS,
+    SEARCH_PATH,
+    CHARACTERS_PATH,
+    APPEARANCES_PATH,
+    paths: { SEARCH_PATH, CHARACTERS_PATH, APPEARANCES_PATH },
+    check,
+    normalizeWhitespace,
+    sleep,
+    shot,
+    currentHash,
+    parseHashQuery,
+    createContext,
+    newTestPage,
+    assertNoOverflow,
+    assertClean,
+    waitForExplore,
+    waitForExploreQuery,
+    gotoHome,
+    waitExploreReady,
+    searchExplore,
+    searchInScope,
+    waitScopeResultsSettled,
+    waitForReader,
+    waitForLocator,
+    waitReaderGone,
+    waitStoryHash,
+    waitStoryGate,
+    waitDialogClosed,
+    openShelf,
+    closeShelf,
+    waitShelfVisible,
+    waitShelfClosed,
+    activeElementInfo,
+    getStoredJson,
+    seedStorageBeforeLoad,
+    fetchStoryJson,
+    requestPathOf,
+    requestQueryOf,
+    parsePostBody,
+    isSearchResponse,
+    isCharactersResponse,
+    waitCharactersSettled,
+    waitCharactersResponse,
+    readCharacterRows,
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.help) {
     printHelp()
     return
   }
-  TOTAL_SECTIONS = opts.round3Only ? 1 : opts.round3 ? 5 : opts.round2Only ? 1 : opts.round2 ? 4 : 3
+  TOTAL_SECTIONS = opts.round4Only
+    ? 1
+    : opts.round4
+      ? 6
+      : opts.round3Only
+        ? 1
+        : opts.round3
+          ? 5
+          : opts.round2Only
+            ? 1
+            : opts.round2
+              ? 4
+              : 3
   legacyAllowance = [
     /Failed to fetch data/i,
     /Failed to load resource/i,
@@ -7827,11 +8043,12 @@ async function main() {
         mockIndex,
         legacyFixture,
         choicesDir: opts.choicesDir,
+        prereqsDir: opts.prereqsDir,
       })
       baseUrl = localServer.baseUrl
       const mode = upstreamBase ? `真实检索接口 → ${upstreamBase}` : '本地样例检索服务'
       console.log(
-        `[server] ${baseUrl} · ${mode} · 静态剧情包 ${opts.storyDir} · 选项包 ${opts.choicesDir} · 旧对照后端 mock ${legacyAvailable ? 'on' : 'off'}`,
+        `[server] ${baseUrl} · ${mode} · 静态剧情包 ${opts.storyDir} · 选项包 ${opts.choicesDir} · 前置包 ${opts.prereqsDir || '<story-dir>/prerequisites'} · 旧对照后端 mock ${legacyAvailable ? 'on' : 'off'}`,
       )
     }
 
@@ -7856,17 +8073,20 @@ async function main() {
     console.log(`[browser] Playwright ${playwright.chromium.name()} · Chromium ${version} · headless`)
 
     const runStart = Date.now()
-    const skipBaseline = opts.round2Only || opts.round3Only
+    const skipBaseline = opts.round2Only || opts.round3Only || opts.round4Only
     if (!skipBaseline) {
       await runViewportSweep(browser, opts)
       await runMainFlow(browser)
       await runErrorScenarios(browser)
     }
-    if (opts.round3Only) {
+    if (opts.round4Only) {
+      await runRound4(buildRound4Context(browser))
+    } else if (opts.round3Only) {
       await runRound3(browser)
     } else {
       if (opts.round2) await runRound2(browser)
       if (opts.round3) await runRound3(browser)
+      if (opts.round4) await runRound4(buildRound4Context(browser))
     }
 
     check(externalRequests.length === 0, '全程无外网请求（全部外网请求已拦截中止）', externalRequests.slice(0, 5).join(' | '))
@@ -7881,7 +8101,9 @@ async function main() {
         `legacy backend: ${legacyAvailable ? 'available (local mock in local-server mode)' : 'unavailable'}`,
         `round2: ${opts.round2 ? 'enabled' : 'disabled'}${opts.round2Only ? ' (only)' : ''}`,
         `round3: ${opts.round3 ? 'enabled' : 'disabled'}${opts.round3Only ? ' (only)' : ''}`,
+        `round4: ${opts.round4 ? 'enabled' : 'disabled'}${opts.round4Only ? ' (only)' : ''}`,
         `choices dir: ${opts.choicesDir}`,
+        `prereqs dir: ${opts.prereqsDir || '<story-dir>/prerequisites'}`,
         ...shots,
         '',
       ].join('\n'),

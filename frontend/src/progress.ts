@@ -28,6 +28,22 @@ export interface ProgressController {
   allows: (id: number) => boolean
   /** 当前已绑定 release 下该任务是否已被标记完成（未绑定/非法 ID 为 false） */
   completed: (id: number) => boolean
+  /**
+   * 批量设置当前 release 的完成状态（只写一次持久化）；返回本次批次内存快照，
+   * 供 undoBatch 在不影响其它进度的情况下仅撤销本次操作；未绑定时返回 null。
+   */
+  applyBatch: (ids: readonly number[], completed: boolean) => ProgressBatchSnapshot | null
+  /**
+   * 仅当仍处于同一 release 且当前完成集合严格等于快照 afterIds 时恢复 beforeIds；
+   * 否则拒绝（避免覆盖期间的单任务/其它批次修改）。成功返回 true。
+   */
+  undoBatch: (snapshot: ProgressBatchSnapshot) => boolean
+}
+
+export interface ProgressBatchSnapshot {
+  release: string
+  beforeIds: number[]
+  afterIds: number[]
 }
 
 const STORAGE_KEY = 'ffxiv.progress.v1'
@@ -166,6 +182,65 @@ function createProgress(): ProgressController {
     return idSet.value.has(id)
   }
 
+  function isCanonicalIds(value: unknown): value is number[] {
+    if (!Array.isArray(value)) return false
+    for (let i = 0; i < value.length; i += 1) {
+      if (!isValidQuestId(value[i])) return false
+      if (i > 0 && (value[i] as number) <= (value[i - 1] as number)) return false
+    }
+    return true
+  }
+
+  function applyBatch(
+    ids: readonly number[],
+    completedTarget: boolean,
+  ): ProgressBatchSnapshot | null {
+    const current = activeRelease.value
+    if (!current) return null
+    if (!Array.isArray(ids)) return null
+    const beforeIds = [...(byRelease.value[current] ?? [])]
+    const nextSet = new Set(beforeIds)
+    let changed = false
+    for (const id of ids) {
+      if (!isValidQuestId(id)) continue
+      if (completedTarget === true) {
+        if (nextSet.has(id)) continue
+        if (nextSet.size >= MAX_IDS_PER_RELEASE) continue
+        nextSet.add(id)
+        changed = true
+      } else if (nextSet.delete(id)) {
+        changed = true
+      }
+    }
+    const afterIds = Array.from(nextSet).sort((a, b) => a - b)
+    if (changed) {
+      byRelease.value = { ...byRelease.value, [current]: afterIds }
+      persist()
+    }
+    return { release: current, beforeIds, afterIds }
+  }
+
+  function undoBatch(snapshot: ProgressBatchSnapshot): boolean {
+    if (!snapshot || typeof snapshot !== 'object') return false
+    if (!isValidRelease(snapshot.release) || snapshot.release !== activeRelease.value) {
+      return false
+    }
+    if (!isCanonicalIds(snapshot.beforeIds) || !isCanonicalIds(snapshot.afterIds)) {
+      return false
+    }
+    const current = byRelease.value[activeRelease.value] ?? []
+    if (current.length !== snapshot.afterIds.length) return false
+    for (let i = 0; i < current.length; i += 1) {
+      if (current[i] !== snapshot.afterIds[i]) return false
+    }
+    byRelease.value = {
+      ...byRelease.value,
+      [activeRelease.value]: [...snapshot.beforeIds],
+    }
+    persist()
+    return true
+  }
+
   return {
     enabled,
     ids,
@@ -175,6 +250,8 @@ function createProgress(): ProgressController {
     toggleQuest,
     allows,
     completed,
+    applyBatch,
+    undoBatch,
   }
 }
 
