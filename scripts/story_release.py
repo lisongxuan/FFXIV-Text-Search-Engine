@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""FFXIV 2.0 统一版本发布编排 CLI（剧情静态包 + 检索索引 + 可选译文）。
+"""FFXIV 2.0 统一版本发布编排 CLI（剧情静态包 + 检索索引 + 可选译文/选项包）。
 
 只做“编排/发布/回滚”，不重复业务逻辑：直接复用
   * scripts/story_export.py     导出/校验剧情静态包
   * scripts/story_translations.py  可选构建/校验 en/ja 译文包（--with-translations）
+  * scripts/story_choices.py    可选构建/校验选项叠加包（--with-choices）
   * apis/story_search.py        构建/校验 SQLite 检索索引
 
 发布根目录（--root，或环境变量 FFXIV_STORY_RELEASE_ROOT）布局::
 
     <root>/
-      versions/<build>/story/       剧情静态包（manifest.json + <release>/ + 可选 translations/）
+      versions/<build>/story/       剧情静态包（manifest.json + <release>/ + 可选 translations/、choices/）
       versions/<build>/index/       检索索引目录（current.json + releases/<release>.sqlite）
       versions/<build>/view/        静态服务视图（由本工具生成/刷新，见下）
         manifest.json -> ../story/manifest.json
         <release> -> ../../<保留build>/story/<release>      （所有保留版本的历史 release 链接）
         translations/<release> -> ../../../<build>/story/translations/<release>
+        choices/<release> -> ../../../<build>/story/choices/<release>
       versions/<build>/release.json 本次构建的发布元数据
       current -> versions/<build>   ★统一原子指针（当前生效版本）
       previous -> versions/<build>  上一个生效版本（供 rollback）
@@ -31,6 +33,11 @@
     重新生成，纳入全部保留 release）。
   * 译文规范 URL /story/translations/<release>/...：当前 release 跟随当前 build
     （当前 build 无译文则不存在/404）；其它历史 release 选最近一次带译文的保留 build。
+  * 选项包规范 URL /story/choices/<release>/...：与译文同策略——当前 release 跟随当前
+    build（无选项包则 404）；其它历史 release 选最近一次带选项包的保留 build。
+  * 同 release 可并存无译文/无选项包/仅译文/仅选项/两者皆有的多个 build：
+      base=<release>；译文=<release>--tr-<safe tv>-<tr8>；
+      选项=<release>--ch-<ch8>；两者=<release>--tr-<safe tv>-<tr8>--ch-<ch8>。
   * <root>/story -> current/view 与 index 视图是稳定链接；首次/旧布局下由 build/activate/
     rollback/repair 自动升级（旧布局为 story -> current/story，无 view/；verify 会提示 repair）。
   * 切换前预检 current/previous/story/index/view 路径：普通文件/目录一律拒绝覆盖；
@@ -41,11 +48,11 @@
     报告 previous_error；repair 或 activate --to 当前版本可清理异常 previous。
   * 损坏 current：activate --to <build>、rollback（若 previous 有效）或 repair 均可显式恢复；
     repair 自动选择 current/previous/最近校验通过的保留版本。
-  * 每次 build 都在 <root>/.staging/<随机>/ 完成 导出 → 可选译文 → 索引 → 全部校验，
+  * 每次 build 都在 <root>/.staging/<随机>/ 完成 导出 → 可选译文/选项包 → 索引 → 全部校验，
     再原子移动到 versions/<build>；--no-activate 不切指针，但会刷新当前视图以纳入新保留版本。
-  * build 名：不构建译文时为剧情包 release；构建译文时为
-    ``<release>--tr-<safe-version>-<译文树摘要前 8 位>``；同一 release 可并存无译文/
-    不同译文版本，供原子切换与回滚。
+  * build 名：按是否带译文/选项包追加后缀（旧的无后缀/仅译文名保持不变）：
+    无译文无选项=release；仅译文=release--tr-<safe-version>-<译文树摘要前8位>；
+    仅选项=release--ch-<选项树摘要前8位>；两者=release--tr-...--ch-...。
   * 无本机路径硬编码；脚本位置由本文件推导，上游/CSV 路径默认由既有脚本推导，
     也可显式传 --source / --reader-out / --mix。
   * 不联网、不写数据库、不触碰线上；仅写 --root 目录。
@@ -55,6 +62,8 @@
     python scripts/story_release.py build --root /tmp/ffxiv-v2-release --version 2026.10.06.0000.0000
     python scripts/story_release.py build --root /tmp/ffxiv-v2-release --version 2026.10.06.0000.0000 \
         --with-translations --translations-version 7.58
+    python scripts/story_release.py build --root /tmp/ffxiv-v2-release --version 2026.10.06.0000.0000 \
+        --with-translations --translations-version 7.58 --with-choices
     python scripts/story_release.py verify  --root /tmp/ffxiv-v2-release
     python scripts/story_release.py status  --root /tmp/ffxiv-v2-release
     python scripts/story_release.py rollback --root /tmp/ffxiv-v2-release
@@ -88,6 +97,7 @@ except ImportError:  # pragma: no cover
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STORY_EXPORT_SCRIPT = REPO_ROOT / "scripts" / "story_export.py"
 STORY_TRANSLATIONS_SCRIPT = REPO_ROOT / "scripts" / "story_translations.py"
+STORY_CHOICES_SCRIPT = REPO_ROOT / "scripts" / "story_choices.py"
 STORY_INDEX_SCRIPT = REPO_ROOT / "apis" / "story_search.py"
 
 ROOT_ENV = "FFXIV_STORY_RELEASE_ROOT"
@@ -384,6 +394,33 @@ def _validate_translations_tree(story_dir: Path, release: str, tv: str,
     return {"version": tv, "files": files, "lines": total_lines, "digest": h.hexdigest()}
 
 
+def _verify_choices_package(story_dir: Path, release: str) -> Dict[str, Any]:
+    """复用 scripts/story_choices.py verify 校验选项包结构/kind2/占位/正文重复等。
+
+    返回 {files, lines, options, bytes, digest}；digest 为生成器与发布编排共用的确定性
+    树摘要（sha256("ffxiv-story-choices-v1\n" + 按 qid 升序 name\0raw\0)）。空包合法。
+    """
+    choices_root = story_dir / "choices"
+    info = _run_json(
+        [sys.executable, str(STORY_CHOICES_SCRIPT), "verify",
+         "--story", str(story_dir), "--choices", str(choices_root)],
+        label="选项包校验", timeout=600,
+    )
+    if (info.get("ok") is not True or info.get("action") != "verify-choices"
+            or info.get("release") != release):
+        raise StoryReleaseError("选项包校验结果与剧情包不一致")
+    digest = info.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise StoryReleaseError("选项包校验返回非法 digest: %r" % (digest,))
+    out: Dict[str, Any] = {"digest": digest}
+    for key in ("files", "lines", "options", "bytes"):
+        val = info.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise StoryReleaseError("选项包校验返回非法 %s: %r" % (key, val))
+        out[key] = val
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # 发布目录/校验
 # --------------------------------------------------------------------------- #
@@ -453,6 +490,16 @@ def _verify_version_dir(vdir: Path, build: str, *, index_python: str,
         if story_meta.get(key) != export_verify.get(key):
             raise StoryReleaseError("发布元数据 story.%s 与剧情包不一致: %s" % (key, build))
 
+    catalog_quest_ids: Optional[List[int]] = None
+
+    def _quest_ids() -> List[int]:
+        nonlocal catalog_quest_ids
+        if catalog_quest_ids is None:
+            catalog = json.loads((story_dir / release / "catalog.json").read_text(encoding="utf-8"))
+            catalog_quest_ids = [q["id"] for ch in catalog.get("chapters") or []
+                                 for q in ch.get("quests") or []]
+        return catalog_quest_ids
+
     tr_meta = meta.get("translations")
     if not isinstance(tr_meta, dict) or not isinstance(tr_meta.get("enabled"), bool):
         raise StoryReleaseError("发布元数据 translations 非法: %s" % build)
@@ -465,9 +512,7 @@ def _verify_version_dir(vdir: Path, build: str, *, index_python: str,
             raise StoryReleaseError(
                 "版本 %s 的译文版本为 %r，与请求 %r 不一致" % (build, tv, translations_version)
             )
-        catalog = json.loads((story_dir / release / "catalog.json").read_text(encoding="utf-8"))
-        quest_ids = [q["id"] for ch in catalog.get("chapters") or [] for q in ch.get("quests") or []]
-        checked = _validate_translations_tree(story_dir, release, tv, quest_ids)
+        checked = _validate_translations_tree(story_dir, release, tv, _quest_ids())
         if tr_meta.get("digest") != checked["digest"] or tr_meta.get("files") != checked["files"] \
                 or tr_meta.get("lines") != checked["lines"]:
             raise StoryReleaseError("发布元数据译文摘要/统计与译文目录不一致: %s" % build)
@@ -478,6 +523,32 @@ def _verify_version_dir(vdir: Path, build: str, *, index_python: str,
             raise StoryReleaseError("无译文版本却存在 story/translations: %s" % build)
         if tr_meta.get("version") is not None or tr_meta.get("digest") is not None:
             raise StoryReleaseError("发布元数据译文字段与 enabled=false 不一致: %s" % build)
+
+    # 选项包：旧版本 release.json 可能没有 choices 字段（按 disabled 兼容）。
+    ch_meta = meta.get("choices")
+    if ch_meta is None:
+        ch_meta = {"enabled": False}
+    if not isinstance(ch_meta, dict) or not isinstance(ch_meta.get("enabled"), bool):
+        raise StoryReleaseError("发布元数据 choices 非法: %s" % build)
+    ch_info: Dict[str, Any] = {"enabled": ch_meta["enabled"]}
+    if ch_meta["enabled"]:
+        if (not isinstance(ch_meta.get("digest"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", ch_meta["digest"])):
+            raise StoryReleaseError("发布元数据选项 digest 非法: %s" % build)
+        for key in ("files", "lines", "options", "bytes"):
+            val = ch_meta.get(key)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise StoryReleaseError("发布元数据选项 %s 非法: %s" % (key, build))
+        checked_ch = _verify_choices_package(story_dir, release)
+        if any(ch_meta.get(key) != checked_ch[key]
+               for key in ("digest", "files", "lines", "options", "bytes")):
+            raise StoryReleaseError("发布元数据选项摘要/统计与选项目录不一致: %s" % build)
+        ch_info.update(checked_ch)
+    else:
+        if (story_dir / "choices").exists():
+            raise StoryReleaseError("无选项版本却存在 story/choices: %s" % build)
+        if any(ch_meta.get(k) is not None for k in ("digest", "files", "lines", "options", "bytes")):
+            raise StoryReleaseError("发布元数据选项字段与 enabled=false 不一致: %s" % build)
 
     return {
         "build": build,
@@ -493,6 +564,7 @@ def _verify_version_dir(vdir: Path, build: str, *, index_python: str,
                   "n_indexed": index_verify.get("n_indexed"),
                   "size_bytes": index_verify.get("size_bytes")},
         "translations": tr_info,
+        "choices": ch_info,
     }
 
 
@@ -563,6 +635,8 @@ def _retained_build_entries(root: Path) -> Dict[str, Dict[str, Any]]:
             continue
         tr = meta.get("translations") if isinstance(meta.get("translations"), dict) else {}
         tr_ok = (tr.get("enabled") is True) and (d / "story" / "translations" / release).is_dir()
+        ch = meta.get("choices") if isinstance(meta.get("choices"), dict) else {}
+        ch_ok = (ch.get("enabled") is True) and (d / "story" / "choices" / release).is_dir()
         entries[d.name] = {
             "build": d.name,
             "release": release,
@@ -570,12 +644,17 @@ def _retained_build_entries(root: Path) -> Dict[str, Dict[str, Any]]:
             "created_at": str(meta.get("created_at") or ""),
             "translations": tr_ok,
             "translations_version": tr.get("version") if tr_ok else None,
+            "choices": ch_ok,
+            "choices_digest": ch.get("digest") if ch_ok else None,
         }
     return entries
 
 
-def _latest_entry(cands, *, require_translations: bool = False):
-    pool = [e for e in cands if (not require_translations or e["translations"])]
+def _latest_entry(cands, *, require_translations: bool = False,
+                  require_choices: bool = False):
+    pool = [e for e in cands
+            if (not require_translations or e["translations"])
+            and (not require_choices or e["choices"])]
     if not pool:
         return None
     return max(pool, key=lambda e: (e["created_at"], e["build"]))
@@ -590,6 +669,9 @@ def _expected_view_links(root: Path, target_build: str) -> Dict[str, str]:
       * translations/<release> -> ../../../<build>/story/translations/<release>
           - 当前 target 的 release：仅当 target 带译文时暴露 target 的译文；target 无译文则不存在（404）
           - 其它历史 release：选最近一次带译文的保留 build（created_at, build 最大）
+      * choices/<release> -> ../../../<build>/story/choices/<release>
+          - 与译文同策略：当前 release 跟随 target（target 无选项包则 404）；
+            其它历史 release 选最近一次带选项包的保留 build。
     """
     entries = _retained_build_entries(root)
     target = entries.get(target_build)
@@ -617,6 +699,16 @@ def _expected_view_links(root: Path, target_build: str) -> Dict[str, str]:
             tr_build = chosen_tr["build"] if chosen_tr is not None else None
         if tr_build is not None:
             spec["translations/" + rel] = "../../../%s/story/translations/%s" % (tr_build, rel)
+        if rel == target_release:
+            ch_build = target_build if target["choices"] else None
+        else:
+            chosen_ch = _latest_entry(
+                [e for e in entries.values() if e["release"] == rel and e["choices"]],
+                require_choices=True,
+            )
+            ch_build = chosen_ch["build"] if chosen_ch is not None else None
+        if ch_build is not None:
+            spec["choices/" + rel] = "../../../%s/story/choices/%s" % (ch_build, rel)
     return spec
 
 
@@ -637,17 +729,18 @@ def _view_problems(root: Path, target_build: str):
     except OSError as exc:
         return ["无法读取视图目录 %s: %s" % (view_path, exc)], spec
     for entry in entries:
-        if entry.name == "translations":
+        if entry.name in ("translations", "choices"):
+            prefix = entry.name + "/"
             if _path_kind(entry) != "dir":
-                issues.append("视图 translations 不是目录: %s" % entry)
+                issues.append("视图 %s 不是目录: %s" % (entry.name, entry))
                 continue
             try:
                 tr_entries = sorted(entry.iterdir(), key=lambda p: p.name)
             except OSError as exc:
-                issues.append("无法读取视图译文目录 %s: %s" % (entry, exc))
+                issues.append("无法读取视图 %s 目录 %s: %s" % (entry.name, entry, exc))
                 continue
             for sub in tr_entries:
-                key = "translations/" + sub.name
+                key = prefix + sub.name
                 if _path_kind(sub) != "symlink":
                     issues.append("视图内存在非符号链接条目: %s" % sub)
                     continue
@@ -686,6 +779,7 @@ def _prepare_view_dir(root: Path, target_build: str) -> Dict[str, Any]:
     try:
         tmp_view.mkdir(parents=False, exist_ok=False)
         (tmp_view / "translations").mkdir()
+        (tmp_view / "choices").mkdir()
         for rel, want in spec.items():
             p = tmp_view / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -1037,13 +1131,19 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
     if not version:
         raise StoryReleaseError("--version 必填（剧情来源客户端版本，写入静态包 manifest.version）")
     with_translations = bool(args.with_translations)
+    with_choices = bool(getattr(args, "with_choices", False))
     tv = (args.translations_version or "").strip()
     if with_translations and not tv:
         raise StoryReleaseError("--with-translations 需要同时提供 --translations-version（译文数据版本，如 7.58）")
-    if not with_translations and (tv or args.reader_out or args.mix):
-        raise StoryReleaseError("--translations-version/--reader-out/--mix 仅在 --with-translations 时有效")
+    if not with_translations and tv:
+        raise StoryReleaseError("--translations-version 仅在 --with-translations 时有效")
+    if not (with_translations or with_choices) and (args.reader_out or args.mix):
+        raise StoryReleaseError("--reader-out/--mix 仅在 --with-translations 或 --with-choices 时有效")
     index_python = _find_index_python(args.index_python)
-    for script in (STORY_EXPORT_SCRIPT, STORY_TRANSLATIONS_SCRIPT, STORY_INDEX_SCRIPT):
+    required_scripts = [STORY_EXPORT_SCRIPT, STORY_TRANSLATIONS_SCRIPT, STORY_INDEX_SCRIPT]
+    if with_choices:
+        required_scripts.append(STORY_CHOICES_SCRIPT)
+    for script in required_scripts:
         if not script.is_file():
             raise StoryReleaseError("缺少依赖脚本: %s" % script)
 
@@ -1099,6 +1199,39 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
             else:
                 _emit_progress("[2/4] 跳过可选译文")
 
+            ch_info: Dict[str, Any] = {"enabled": False}
+            if with_choices:
+                _emit_progress("[2/4] 构建可选选项包（story_choices.py）")
+                ch_cmd = [sys.executable, str(STORY_CHOICES_SCRIPT),
+                          "--story", str(story_stage),
+                          "--out", str(story_stage / "choices")]
+                if args.reader_out:
+                    ch_cmd += ["--reader-out", args.reader_out]
+                if args.mix:
+                    ch_cmd += ["--mix", args.mix]
+                ch_summary = _run_json(ch_cmd, label="选项构建", timeout=3600)
+                if ch_summary.get("ok") is not True or ch_summary.get("release") != release:
+                    raise StoryReleaseError("选项构建结果与剧情包不一致")
+                expected_ch_dir = (story_stage / "choices" / release).resolve()
+                if (ch_summary.get("release_dir") is not None
+                        and Path(str(ch_summary["release_dir"])).resolve() != expected_ch_dir):
+                    raise StoryReleaseError("选项构建输出目录与暂存路径不一致: %r" % ch_summary.get("release_dir"))
+                checked_ch = _verify_choices_package(story_stage, release)
+                ch_info = {"enabled": True, **checked_ch}
+                for key, stat_key in (("quest_files", "files"),
+                                      ("quests_with_choices", "files"),
+                                      ("lines", "lines"),
+                                      ("options", "options"),
+                                      ("bytes", "bytes"),
+                                      ("digest", "digest")):
+                    if ch_summary.get(key) is not None and ch_summary.get(key) != checked_ch[stat_key]:
+                        raise StoryReleaseError(
+                            "选项构建 %s 与目录统计不一致（%r != %r）"
+                            % (key, ch_summary.get(key), checked_ch[stat_key])
+                        )
+            else:
+                _emit_progress("[2/4] 跳过可选选项包")
+
             _emit_progress("[3/4] 构建检索索引（story_search.py build）")
             idx_summary = _run_json(
                 [index_python, str(STORY_INDEX_SCRIPT), "build",
@@ -1109,11 +1242,13 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                     or idx_summary.get("version") != version:
                 raise StoryReleaseError("索引构建结果与剧情包 release/version 不一致")
 
-            # build 名：无译文 = release；带译文 = release--tr-<safe tv>-<译文树摘要前8位>
+            # build 名：base=release；仅译文=release--tr-...；仅选项=release--ch-...；
+            # 两者=release--tr-...--ch-...（旧的无后缀/仅译文名保持不变）。
+            build_id = release
             if with_translations:
-                build_id = "%s--tr-%s-%s" % (release, _safe_token(tv), tr_info["digest"][:8])
-            else:
-                build_id = release
+                build_id += "--tr-%s-%s" % (_safe_token(tv), tr_info["digest"][:8])
+            if with_choices:
+                build_id += "--ch-%s" % ch_info["digest"][:8]
             if not BUILD_RE.fullmatch(build_id) or len(build_id) > 160:
                 raise StoryReleaseError("构建出的 build 名称非法或过长: %r" % build_id)
 
@@ -1151,6 +1286,14 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                     "files": tr_info.get("files") if with_translations else None,
                     "lines": tr_info.get("lines") if with_translations else None,
                 },
+                "choices": {
+                    "enabled": with_choices,
+                    "digest": ch_info.get("digest") if with_choices else None,
+                    "files": ch_info.get("files") if with_choices else None,
+                    "lines": ch_info.get("lines") if with_choices else None,
+                    "options": ch_info.get("options") if with_choices else None,
+                    "bytes": ch_info.get("bytes") if with_choices else None,
+                },
             }
             _atomic_write_json(staging / "release.json", state_meta)
 
@@ -1175,6 +1318,11 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                     raise StoryReleaseError("已存在同名 build 但译文开关不一致: %s" % build_id)
                 if with_translations and (old_meta.get("translations") or {}).get("digest") != tr_info["digest"]:
                     raise StoryReleaseError("已存在同名 build 但译文内容摘要不一致: %s" % build_id)
+                old_ch = old_meta.get("choices") if isinstance(old_meta.get("choices"), dict) else {"enabled": False}
+                if bool(old_ch.get("enabled", False)) is not with_choices:
+                    raise StoryReleaseError("已存在同名 build 但选项开关不一致: %s" % build_id)
+                if with_choices and old_ch.get("digest") != ch_info["digest"]:
+                    raise StoryReleaseError("已存在同名 build 但选项内容摘要不一致: %s" % build_id)
                 reused = True
             else:
                 os.replace(str(staging), str(final_dir))
@@ -1219,6 +1367,7 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                 "release": release,
                 "version": version,
                 "translations": final_meta.get("translations", {"enabled": False}),
+                "choices": final_meta.get("choices", {"enabled": False}),
                 "reused": reused,
                 "activated": activated,
                 "changed": changed,
@@ -1237,6 +1386,7 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
                     "story_digest": staged_check["story"]["digest"],
                     "index_sha256": staged_check["index"]["sha256"],
                     "translations_digest": staged_check["translations"].get("digest"),
+                    "choices_digest": staged_check["choices"].get("digest"),
                 },
             }
             return summary
@@ -1311,6 +1461,7 @@ def cmd_verify(args: argparse.Namespace) -> Dict[str, Any]:
             "story": info["story"],
             "index": info["index"],
             "translations": info["translations"],
+            "choices": info["choices"],
             "ok": not base["errors"],
         })
         return base
@@ -1344,12 +1495,16 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
             meta = _read_build_meta(root, d.name) or {}
             tr = meta.get("translations") or {}
+            ch = meta.get("choices") if isinstance(meta.get("choices"), dict) else {}
             builds.append({
                 "build": d.name,
                 "release": meta.get("release"),
                 "version": meta.get("version"),
                 "translations": {"enabled": bool(tr.get("enabled")),
                                  "version": tr.get("version"), "lines": tr.get("lines")},
+                "choices": {"enabled": bool(ch.get("enabled")),
+                            "files": ch.get("files"), "lines": ch.get("lines"),
+                            "options": ch.get("options")},
                 "created_at": meta.get("created_at"),
                 "is_current": d.name == current,
                 "is_previous": d.name == previous,
@@ -1541,7 +1696,7 @@ def cmd_repair(args: argparse.Namespace) -> Dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="story_release.py",
-        description="FFXIV 2.0 统一版本发布编排（剧情静态包 + 检索索引 + 可选译文；离线）",
+        description="FFXIV 2.0 统一版本发布编排（剧情静态包 + 检索索引 + 可选译文/选项包；离线）",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -1552,12 +1707,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="可选：剧情 rd 源目录（透传 story_export.py --source；缺省由该脚本推导）")
     b.add_argument("--with-translations", action="store_true",
                    help="同时构建/发布可选 en/ja 译文包（需 --translations-version）")
+    b.add_argument("--with-choices", action="store_true",
+                   help="同时构建/发布可选选项叠加包（复用 scripts/story_choices.py；不修改 beat 编号）")
     b.add_argument("--translations-version", "--translation-version", dest="translations_version",
                    default=None, help="译文数据版本（如 7.58；仅 --with-translations 时有效）")
     b.add_argument("--reader-out", default=None,
-                   help="可选：上游 ffxiv-story-reader/atlas/out（透传 story_translations.py）")
+                   help="可选：上游 ffxiv-story-reader/atlas/out（透传 story_translations.py / story_choices.py）")
     b.add_argument("--mix", default=None,
-                   help="可选：ffxiv-datamining-mixed 根目录（透传 story_translations.py）")
+                   help="可选：ffxiv-datamining-mixed 根目录（透传 story_translations.py / story_choices.py）")
     b.add_argument("--index-python", default=None,
                    help="可选：运行 apis/story_search.py 的 Python（需 Flask；默认自动探测，可用 %s）" % INDEX_PYTHON_ENV)
     b.add_argument("--no-activate", action="store_true", help="只构建并发布版本目录，不切换 current")

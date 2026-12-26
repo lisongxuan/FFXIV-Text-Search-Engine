@@ -1,6 +1,54 @@
 // Home.vue
 <template>
-  <div class="home-root">
+  <div
+    v-if="progress.enabled.value"
+    class="home-root progress-lock-root"
+    data-testid="home-progress-lock"
+    role="alertdialog"
+    aria-modal="true"
+    aria-labelledby="home-progress-lock-title"
+    aria-describedby="home-progress-lock-desc"
+  >
+    <main class="home-main progress-lock-main">
+      <section class="progress-lock-card">
+        <p class="progress-lock-kicker">{{ progressLockUi.kicker }}</p>
+        <h1
+          id="home-progress-lock-title"
+          class="progress-lock-title"
+          data-testid="home-progress-lock-title"
+        >
+          {{ progressLockUi.title }}
+        </h1>
+        <p
+          id="home-progress-lock-desc"
+          class="progress-lock-desc"
+          data-testid="home-progress-lock-desc"
+        >
+          {{ progressLockUi.desc }}
+        </p>
+        <div class="progress-lock-actions">
+          <button
+            type="button"
+            class="progress-lock-btn is-primary"
+            data-testid="home-progress-lock-home"
+            @click="goHomeFromLock"
+          >
+            {{ progressLockUi.home }}
+          </button>
+          <button
+            type="button"
+            class="progress-lock-btn"
+            data-testid="home-progress-lock-exit"
+            @click="exitProgressMode"
+          >
+            {{ progressLockUi.exit }}
+          </button>
+        </div>
+        <p class="progress-lock-note">{{ progressLockUi.note }}</p>
+      </section>
+    </main>
+  </div>
+  <div v-else class="home-root">
     <BaseHeader />
 
     <main class="home-main">
@@ -450,9 +498,11 @@ import {
   type StoryMatch,
   type StoryOpenFn,
 } from './storyBridge'
+import { useProgress } from './progress'
 
 const { t, locale } = useI18n()
 const router = useRouter()
+const progress = useProgress()
 
 interface Column {
   id: number
@@ -557,6 +607,26 @@ const catalogOpen = ref(false)
 const activeChapterId = ref<number | null>(null)
 
 const isZh = computed(() => String(locale.value || '').toLowerCase().startsWith('zh'))
+
+const progressLockUi = computed(() =>
+  isZh.value
+    ? {
+        kicker: '只看已完成模式',
+        title: '对照页已隐藏',
+        desc: '只看已完成模式已开启，旧对照页不会加载或展示未完成内容。请返回首页查看已完成任务，或显式退出该模式。',
+        note: '已完成记录按当前剧情发布 release 保存在本机；退出模式不会清除记录。',
+        home: '返回首页',
+        exit: '退出只看已完成模式',
+      }
+    : {
+        kicker: 'COMPLETED ONLY',
+        title: 'Compare page hidden',
+        desc: 'Completed-only mode is on, so the compare page is not loaded and unfinished content is not shown. Return home to view completed quests, or explicitly exit this mode.',
+        note: 'Completed quests are stored on this device per story release; exiting the mode does not clear them.',
+        home: 'Back to home',
+        exit: 'Exit completed-only mode',
+      },
+)
 
 const ui = computed(() =>
   isZh.value
@@ -985,7 +1055,16 @@ const goExplore = (): void => {
   void router.push('/')
 }
 
+const exitProgressMode = (): void => {
+  progress.setEnabled(false)
+}
+
+const goHomeFromLock = (): void => {
+  void router.push('/').catch(() => {})
+}
+
 const warmStoryCatalog = (nextRows: ResultRow[]): void => {
+  if (progress.enabled.value) return
   if (storyStore.status !== 'idle') return
   if (!nextRows.some((row) => row.path)) return
   // 缺包时 ensureStoryCatalog 内部静默降级为 unavailable，不抛错、不干扰搜索
@@ -993,6 +1072,7 @@ const warmStoryCatalog = (nextRows: ResultRow[]): void => {
 }
 
 const openStoryFromRow = (row: ResultRow): void => {
+  if (progress.enabled.value) return
   const match = storyMatchFor(row)
   if (!match) return
   const targetText = pickChineseOriginal(row.data)
@@ -1003,6 +1083,7 @@ const openStoryFromRow = (row: ResultRow): void => {
 }
 
 const openStoryCatalog = (): void => {
+  if (progress.enabled.value) return
   catalogOpen.value = true
   if (storyStore.status === 'idle' || storyStore.status === 'unavailable') {
     void ensureStoryCatalog({ force: storyStore.status === 'unavailable' })
@@ -1010,10 +1091,12 @@ const openStoryCatalog = (): void => {
 }
 
 const retryCatalog = (): void => {
+  if (progress.enabled.value) return
   void retryStoryCatalog()
 }
 
 const chooseCatalogQuest = (quest: StoryCatalogQuest): void => {
+  if (progress.enabled.value) return
   catalogOpen.value = false
   requestStoryOpen({ questId: quest.id })
 }
@@ -1081,7 +1164,7 @@ const resetSearchView = (): void => {
 }
 
 const handleInputChange = async (value: string, newSearchFlag = true): Promise<void> => {
-  if (contextFlag.value) return
+  if (contextFlag.value || progress.enabled.value) return
   const queryText = inputValue.value
   if (!queryText || !queryText.trim()) {
     resetSearchView()
@@ -1213,6 +1296,7 @@ const goToPage = (page: number): void => {
 }
 
 const loadContext = async (name: string): Promise<void> => {
+  if (progress.enabled.value) return
   contextName.value = name
   const seq = ++contextSeq
   const keywords = extractKeywords(cacheInputValue || inputValue.value)
@@ -1407,7 +1491,11 @@ onBeforeUnmount(() => {
   if (typeof document !== 'undefined') document.body.style.overflow = ''
 })
 
-onMounted(async () => {
+let homeInitialized = false
+
+const initializeHome = async (): Promise<void> => {
+  if (homeInitialized) return
+  homeInitialized = true
   const storedPageLanguage = readCookieJson('pageLanguage')
   if (typeof storedPageLanguage === 'string' && storedPageLanguage) {
     locale.value = storedPageLanguage
@@ -1444,7 +1532,30 @@ onMounted(async () => {
   } catch (error) {
     console.error('Failed to fetch data:', error)
   }
+}
+
+onMounted(() => {
+  if (!progress.enabled.value) void initializeHome()
 })
+
+watch(
+  () => progress.enabled.value,
+  (enabled) => {
+    if (enabled) {
+      // 进入只看已完成：忽略/清空在途对照查询，关闭弹层；模板整页切换为遮挡页。
+      searchSeq += 1
+      contextSeq += 1
+      loading.value = false
+      dialogFormVisible.value = false
+      catalogOpen.value = false
+      contextFlag.value = false
+      searchError.value = ''
+      if (typeof document !== 'undefined') document.body.style.overflow = ''
+    } else {
+      void initializeHome()
+    }
+  },
+)
 </script>
 
 <style scoped>
@@ -3203,6 +3314,112 @@ onMounted(async () => {
 
   .ink-modal-backdrop {
     padding: 8px;
+  }
+}
+
+/* 只看已完成模式：对照页整页遮挡（不渲染旧对照内容，直接深链也只显示遮挡页） */
+.progress-lock-root {
+  justify-content: flex-start;
+}
+.progress-lock-root .progress-lock-main {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 56px 24px;
+}
+.progress-lock-card {
+  width: min(500px, 100%);
+  padding: 34px 30px 28px;
+  border: 1px solid var(--ink-line);
+  border-radius: 20px;
+  background:
+    radial-gradient(520px 260px at 50% -20%, rgba(216, 184, 122, 0.14), transparent 72%),
+    var(--ink-panel-deep);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.46);
+  text-align: center;
+}
+.progress-lock-kicker {
+  margin: 0 0 10px;
+  color: var(--ink-gold);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+.progress-lock-title {
+  margin: 0 0 12px;
+  color: var(--ink-gold-strong);
+  font-family: var(--ink-serif);
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.progress-lock-desc {
+  margin: 0 0 22px;
+  color: var(--ink-text-soft);
+  font-size: 14px;
+  line-height: 1.78;
+}
+.progress-lock-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.progress-lock-btn {
+  min-height: 40px;
+  padding: 0 18px;
+  border: 1px solid rgba(216, 184, 122, 0.42);
+  border-radius: 10px;
+  background: rgba(13, 19, 28, 0.78);
+  color: var(--ink-text);
+  font-size: 14px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.progress-lock-btn:hover,
+.progress-lock-btn:focus-visible {
+  border-color: var(--ink-gold-strong);
+  background: rgba(216, 184, 122, 0.14);
+  color: var(--ink-gold-strong);
+}
+.progress-lock-btn.is-primary {
+  border-color: var(--ink-gold);
+  background: var(--ink-gold);
+  color: #141a22;
+  font-weight: 600;
+}
+.progress-lock-btn.is-primary:hover,
+.progress-lock-btn.is-primary:focus-visible {
+  background: var(--ink-gold-strong);
+  color: #141a22;
+}
+.progress-lock-note {
+  margin: 18px 0 0;
+  color: var(--ink-text-dim);
+  font-size: 12px;
+  line-height: 1.7;
+}
+@media (max-width: 520px) {
+  .progress-lock-root .progress-lock-main {
+    padding: 28px 16px;
+  }
+  .progress-lock-card {
+    padding: 26px 18px 22px;
+  }
+  .progress-lock-title {
+    font-size: 22px;
+  }
+  .progress-lock-actions {
+    flex-direction: column;
+  }
+  .progress-lock-btn {
+    width: 100%;
   }
 }
 </style>

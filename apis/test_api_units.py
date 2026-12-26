@@ -537,3 +537,75 @@ def test_search_across_tables_strict_empty_keyword(app_module):
     rows, total = app_module._search_across_tables(
         "   ", [("cn", "7.56", "cn_7_56")], page=1, per_page=10, mode="strict")
     assert (rows, total) == ([], 0)
+
+
+# ---------------------------------------------------------------------------
+# data_around_path_and_id：显式 near_range=0 只返回当前行；未指定沿用配置
+# ---------------------------------------------------------------------------
+class _FakePathRow:
+    def __init__(self, id_, name, data, path):
+        self.id = id_
+        self.name = name
+        self.data = data
+        self.path = path
+
+
+class _FakePathQuery:
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def filter_by(self, **kwargs):
+        return _FakePathQuery(
+            [r for r in self._rows if all(getattr(r, key) == value for key, value in kwargs.items())]
+        )
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def all(self):
+        return list(self._rows)
+
+
+class _FakePathSession:
+    def __init__(self, rows):
+        self._rows = rows
+        self.closed = False
+
+    def query(self, table):
+        return _FakePathQuery(self._rows)
+
+    def close(self):
+        self.closed = True
+
+
+class _FakePathDB:
+    def __init__(self, rows):
+        self.session = _FakePathSession(rows)
+
+
+def test_data_around_path_and_id_zero_near_range_only_current(
+    app_module, guard_env, monkeypatch
+):
+    path = "quest/001/Test.csv"
+    rows = [_FakePathRow(i, "TEXT_%d" % i, "line %d" % i, path) for i in range(1, 11)]
+    rows.append(_FakePathRow(5, "OTHER", "other path", "quest/002/Other.csv"))
+    monkeypatch.setattr(app_module, "Data", lambda table_name: table_name)
+    monkeypatch.setattr(app_module, "db", _FakePathDB(rows))
+    monkeypatch.setattr(app_module, "near_range", 2)
+    client = app_module.app.test_client()
+
+    def get_ids(**extra):
+        params = {"path": path, "id": 5, "language": "cn", "version": "7.56"}
+        params.update(extra)
+        resp = client.get("/data_around_path_and_id", query_string=params)
+        assert resp.status_code == 200, resp.data
+        payload = resp.get_json()
+        assert isinstance(payload, list), payload
+        return [item["id"] for item in payload]
+
+    # 显式 near_range=0 只返回当前行（不得回退到配置 near_range=2）。
+    assert get_ids(near_range=0) == [5]
+    # 未指定时沿用配置 near_range=2（同 path 共 10 行，id=5 位于索引 4）。
+    assert get_ids() == [3, 4, 5, 6, 7]
+    # 显式非零参数保持原有语义。
+    assert get_ids(near_range=1) == [4, 5, 6]

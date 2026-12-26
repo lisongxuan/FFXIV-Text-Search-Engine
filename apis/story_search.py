@@ -13,6 +13,19 @@
         400 {"message": str, "code": str}
         503 {"message": str, "code": "index_unavailable"}
 
+    GET /api/story/characters?name=可选名字子串&page=1&chapter=可选章节ID
+        name/chapter 均可选（空或纯空白 name 视为未提供；chapter 单独可用）；
+        page 从 1 开始，每页固定 20 条。
+        200 {"release": str, "version": str, "total": int, "page": int,
+             "items": [{"name": str, "lines": int, "quests": int}]}
+        400/503 错误结构同上。
+
+    限定“只看已完成”模式（普通 GET 模式不变）：
+        POST 同 URL（保留原 query 参数），Content-Type: application/json，
+        body {"release": str, "questIds": [int, ...]}。
+        空 questIds 返回空结果；release 过期/不匹配 409 stale_release；非法/未知 ID
+        400 bad_quest_ids；绝不回退全库。完成集合在计数/聚合/分页前过滤。
+
 设计（沿用 task-9 实测方案）：
   * 输入是 task-5 导出的版本化静态包（manifest.json + <release>/catalog.json +
     <release>/quests/<id>.json）；只读 JSON，不执行任何 JS/外部命令。
@@ -23,6 +36,9 @@
     查询是折叠后文本的字面子串；不做标点归一化 / 别名 / 模糊匹配。
   * 排除“已确认占位”（精确模式，见 is_confirmed_placeholder）；保留不同位置的重复行，
     不做去重；排序固定为剧情顺序 bid（章节顺序 → 任务顺序 → beat 顺序）。
+  * 角色档案仅统计 kind 3/8（对白/过场台词）且有明确说话人的已索引行，排除系统/占位
+    说话人标签（见 is_excluded_character_name）；按折叠说话人名聚合，输出
+    lines（行数，不去重）、quests（去重任务数）；排序固定为 lines 降序、name 升序。
   * 索引与静态包 release 绑定；构建在 staging DB 中进行，校验后原子替换
     releases/<release>.sqlite，再原子切换 current.json；相同 release+内容重复构建幂等。
 
@@ -72,7 +88,12 @@ BUILDER_VERSION = "1"
 PAGE_SIZE = 20
 MAX_Q_CHARS = 200
 MAX_SPEAKER_CHARS = 100
+CHARACTER_NAME_MAX_CHARS = 100
 MAX_PAGE = 1_000_000_000
+MAX_PROGRESS_BODY_BYTES = 1024 * 1024  # 至少可容纳 5,215 个任务 ID（实际约 31 KB）
+PROGRESS_TEMP_TABLE = "progress_qids"
+MAX_SAFE_INTEGER = 9007199254740991  # JS Number.MAX_SAFE_INTEGER：questIds 按安全整数约束
+CHARACTER_PROGRESS_CACHE_MAX = 8      # 限定模式角色聚合结果的有界内存缓存（按 IndexState 快照隔离）
 # 索引指针在加载期间可能被原子切换：前后重读失败时最多重试的次数（有限重试，避免死循环）。
 POINTER_RELOAD_ATTEMPTS = 3
 
@@ -92,6 +113,19 @@ PLACEHOLDER_RE = re.compile(
     + r"(?:[／/]" + _PLACEHOLDER_TOKEN + r"★?)?★?[）)]?$"
 )
 PLACEHOLDER_POLICY = "confirmed-placeholders-v1"
+
+# 角色档案（/api/story/characters）只统计 kind 3/8；说话人为系统/占位/旁白标签时不计入。
+# 规则保持保守、可解释：只排除明确的非角色标签，不按全大写/英文/问号等误伤真实角色名。
+CHARACTER_KINDS = (3, 8)
+CHARACTER_EXCLUDED_EXACT = frozenset({
+    "announce",             # 系统播报
+    "mysteryvoice",         # 未知声音占位
+    "旁白",                 # 旁白/叙述（非角色）
+    "narrator",
+    "narratorvoice",
+    "narration",
+})
+CHARACTER_EXCLUDED_ID_RE = re.compile(r"^[a-z][a-z0-9]*_[0-9]{3}_[0-9]{3}$")
 
 
 class StorySearchError(Exception):
@@ -143,6 +177,30 @@ def is_confirmed_placeholder(text: str) -> bool:
     if stripped in PLACEHOLDER_EXACT:
         return True
     return bool(PLACEHOLDER_RE.fullmatch(stripped))
+
+
+def is_excluded_character_name(name: str) -> bool:
+    """角色档案的说话人过滤：空/纯符号、系统/播报/占位声音/旁白/内部占位 ID。
+
+    保留真实角色名（包括原始英文标签如 LAHABREAEORZEA / HYDAELYN、带问号或符号的真实
+    角色描述、SAILORPANICVOICEA 这类角色标签）；只排除明确的系统/占位/非角色说话人。
+    """
+    folded = fold_text(name)
+    if not folded or not any(ch.isalnum() for ch in folded):
+        return True
+    if "系统" in folded or folded.startswith("system"):
+        return True
+    if "none_voice" in folded:
+        return True
+    if folded in CHARACTER_EXCLUDED_EXACT:
+        return True
+    if folded.endswith("narration"):
+        return True
+    if CHARACTER_EXCLUDED_ID_RE.fullmatch(folded):
+        return True
+    if is_confirmed_placeholder(name):
+        return True
+    return False
 
 
 def utc_now_iso() -> str:
@@ -851,7 +909,8 @@ def verify_index(index_dir: str | Path, story_dir: Optional[str | Path] = None) 
 
 class IndexState:
     __slots__ = ("release", "version", "db_path", "sha256", "package_digest",
-                 "chapters", "chapters_by_id", "quests", "n_indexed")
+                 "chapters", "chapters_by_id", "quests", "n_indexed",
+                 "characters_cache", "characters_progress_cache")
 
     def __init__(self, release: str, version: str, db_path: Path, sha256: str,
                  package_digest: str, chapters: Dict[int, Dict[str, Any]],
@@ -865,6 +924,13 @@ class IndexState:
         self.chapters_by_id = chapters          # alias
         self.quests = quests                    # qid -> {qid,name,cid}
         self.n_indexed = n_indexed
+        # 首次 /characters（无 chapter 参数）时惰性计算；绑定当前不可变索引快照。
+        # 元素为 (speaker_fold, name, lines, quests)，已过滤系统/占位并按契约排序。
+        self.characters_cache: Optional[List[Tuple[str, str, int, int]]] = None
+        # 限定模式（POST questIds）的过滤后角色统计缓存：key=(chapter_cord, name_folded,
+        # sorted unique questIds)，值为过滤+聚合+排序后的完整列表（分页在缓存之后）。
+        # 有界（最多 8 组），随当前索引快照失效；绝不用于普通模式/空集合。
+        self.characters_progress_cache: Dict[Tuple[Any, ...], List[Tuple[str, str, int, int]]] = {}
 
 
 class IndexManager:
@@ -1000,6 +1066,63 @@ def _fold_query_param(value: str) -> str:
     return fold_text(value)
 
 
+def parse_progress_payload(payload: Any, state: IndexState) -> Tuple[int, ...]:
+    """校验限定模式 body `{release, questIds}`；返回排序去重后的完成任务 ID 元组。
+
+    绝不回退全库：结构/类型错误、release 过期、未知/非法 ID 全部拒绝；空数组合法。
+    """
+    if not isinstance(payload, dict):
+        raise ApiProblem(400, "bad_body", "请求体必须是 JSON 对象")
+    release = payload.get("release")
+    if (not isinstance(release, str) or not release or len(release) > 128
+            or not RELEASE_RE.fullmatch(release)):
+        raise ApiProblem(400, "bad_release", "release 必须是非空且合法的 release 字符串")
+    if release != state.release:
+        raise ApiProblem(
+            409, "stale_release",
+            f"release 已过期或不匹配（请求 {release}，当前 {state.release}），请刷新剧情目录与进度后重试",
+        )
+    raw_ids = payload.get("questIds")
+    if not isinstance(raw_ids, list):
+        raise ApiProblem(400, "bad_quest_ids", "questIds 必须是任务 ID 数组")
+    ids = set()
+    for idx, value in enumerate(raw_ids):
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or value <= 0 or value > MAX_SAFE_INTEGER):
+            raise ApiProblem(400, "bad_quest_ids", f"questIds[{idx}] 必须是正整数任务 ID")
+        if value not in state.quests:
+            raise ApiProblem(400, "bad_quest_ids", f"questIds[{idx}]={value} 不是当前 release 的有效任务 ID")
+        ids.add(value)
+    return tuple(sorted(ids))
+
+
+def _read_progress_body() -> Any:
+    """读取并解析 POST 的 JSON body；限制 Content-Type 与体积，不把请求体错误变成 500。"""
+    if request.mimetype != "application/json":
+        raise ApiProblem(415, "unsupported_media_type", "POST 请求必须使用 Content-Type: application/json")
+    content_length = request.content_length
+    if content_length is not None and content_length > MAX_PROGRESS_BODY_BYTES:
+        raise ApiProblem(413, "payload_too_large", f"请求体过大（上限 {MAX_PROGRESS_BODY_BYTES} 字节）")
+    raw = request.stream.read(MAX_PROGRESS_BODY_BYTES + 1)
+    if len(raw) > MAX_PROGRESS_BODY_BYTES:
+        raise ApiProblem(413, "payload_too_large", f"请求体过大（上限 {MAX_PROGRESS_BODY_BYTES} 字节）")
+    if not raw:
+        raise ApiProblem(400, "bad_body", "请求体不能为空")
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ApiProblem(400, "bad_body", "请求体必须是有效的 UTF-8 JSON 对象") from exc
+
+
+def _install_progress_filter(conn: sqlite3.Connection, quest_ids: Sequence[int]) -> None:
+    """把完成 ID 装入连接私有 TEMP 表，供 SQL 在计数/聚合/分页前过滤（避开 IN 变量上限）。"""
+    conn.execute(f"CREATE TEMP TABLE {PROGRESS_TEMP_TABLE}(qid INTEGER PRIMARY KEY)")
+    conn.executemany(
+        f"INSERT INTO {PROGRESS_TEMP_TABLE}(qid) VALUES (?)",
+        ((int(qid),) for qid in quest_ids),
+    )
+
+
 def parse_search_params(args: Any, state: IndexState) -> Dict[str, Any]:
     """按契约校验参数；不依赖数据库错误文本。"""
     q_raw = args.get("q", "")
@@ -1025,7 +1148,10 @@ def parse_search_params(args: Any, state: IndexState) -> Dict[str, Any]:
     if chapter_raw:
         if not _QUERY_INT_RE.fullmatch(chapter_raw):
             raise ApiProblem(400, "bad_chapter", "chapter 必须是正整数章节 ID")
-        chapter_id = int(chapter_raw)
+        try:
+            chapter_id = int(chapter_raw)
+        except ValueError as exc:
+            raise ApiProblem(400, "bad_chapter", "chapter 必须是正整数章节 ID") from exc
         if chapter_id not in state.chapters:
             raise ApiProblem(400, "bad_chapter", f"未知章节 ID: {chapter_id}")
 
@@ -1034,7 +1160,10 @@ def parse_search_params(args: Any, state: IndexState) -> Dict[str, Any]:
     else:
         if not _QUERY_INT_RE.fullmatch(page_raw):
             raise ApiProblem(400, "bad_page", "page 必须是从 1 开始的整数")
-        page = int(page_raw)
+        try:
+            page = int(page_raw)
+        except ValueError as exc:
+            raise ApiProblem(400, "bad_page", f"page 必须在 1..{MAX_PAGE} 之间") from exc
         if page < 1 or page > MAX_PAGE:
             raise ApiProblem(400, "bad_page", f"page 必须在 1..{MAX_PAGE} 之间")
 
@@ -1047,12 +1176,19 @@ def parse_search_params(args: Any, state: IndexState) -> Dict[str, Any]:
     }
 
 
-def run_search(state: IndexState, params: Dict[str, Any]) -> Dict[str, Any]:
-    """执行参数化查询，返回契约 JSON 结构（不含 Flask 对象）。"""
+def run_search(state: IndexState, params: Dict[str, Any], *,
+               allowed_qids: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+    """执行参数化查询，返回契约 JSON 结构（不含 Flask 对象）。
+
+    allowed_qids 为 None 表示普通模式；非 None 时先限定完成任务再计数/分页（空集合返回空）。
+    """
     q_folded = params["q_folded"]
     speaker_folded = params["speaker_folded"]
     chapter_cord = params["chapter_cord"]
     page = params["page"]
+    allowed: Optional[Tuple[int, ...]] = (
+        None if allowed_qids is None else tuple(int(qid) for qid in allowed_qids)
+    )
     where: List[str] = []
     values: List[Any] = []
     if q_folded:
@@ -1070,6 +1206,12 @@ def run_search(state: IndexState, params: Dict[str, Any]) -> Dict[str, Any]:
     if not where:
         # 已被 parse_search_params 拦截；防御性兜底。
         raise ApiProblem(400, "missing_query", "请至少填写关键词（q）或角色名（speaker）")
+    if allowed is not None and not allowed:
+        # 空完成集：明确返回空，绝不回退全库。
+        return {"release": state.release, "version": state.version,
+                "total": 0, "page": page, "items": []}
+    if allowed is not None:
+        from_sql += f" JOIN temp.{PROGRESS_TEMP_TABLE} pq ON pq.qid = b.qid"
     where_sql = " AND ".join(where)
     try:
         conn = _sqlite_connect_ro(state.db_path)
@@ -1077,6 +1219,8 @@ def run_search(state: IndexState, params: Dict[str, Any]) -> Dict[str, Any]:
         raise IndexUnavailable(f"索引无法打开: {exc}") from exc
     try:
         conn.row_factory = sqlite3.Row
+        if allowed is not None:
+            _install_progress_filter(conn, allowed)
         total = int(conn.execute(
             f"SELECT count(*) FROM {from_sql} WHERE {where_sql}", values
         ).fetchone()[0])
@@ -1110,6 +1254,177 @@ def run_search(state: IndexState, params: Dict[str, Any]) -> Dict[str, Any]:
         raise IndexUnavailable(f"索引读取失败: {exc}") from exc
     finally:
         conn.close()
+    return {
+        "release": state.release,
+        "version": state.version,
+        "total": total,
+        "page": page,
+        "items": items,
+    }
+
+
+def parse_characters_params(args: Any, state: IndexState) -> Dict[str, Any]:
+    """解析 /api/story/characters 参数；name/chapter 均可选，page 与 /search 同规。"""
+    name_raw = args.get("name", "")
+    chapter_raw = args.get("chapter", "")
+    page_raw = args.get("page", "")
+    name_raw = "" if name_raw is None else str(name_raw)
+    chapter_raw = "" if chapter_raw is None else str(chapter_raw).strip()
+    page_raw = "" if page_raw is None else str(page_raw).strip()
+
+    if len(name_raw) > CHARACTER_NAME_MAX_CHARS:
+        raise ApiProblem(400, "name_too_long", f"name 最多 {CHARACTER_NAME_MAX_CHARS} 个字符")
+    name_folded = _fold_query_param(name_raw)
+
+    chapter_id: Optional[int] = None
+    if chapter_raw:
+        if not _QUERY_INT_RE.fullmatch(chapter_raw):
+            raise ApiProblem(400, "bad_chapter", "chapter 必须是正整数章节 ID")
+        try:
+            chapter_id = int(chapter_raw)
+        except ValueError as exc:
+            raise ApiProblem(400, "bad_chapter", "chapter 必须是正整数章节 ID") from exc
+        if chapter_id not in state.chapters:
+            raise ApiProblem(400, "bad_chapter", f"未知章节 ID: {chapter_id}")
+
+    if page_raw == "":
+        page = 1
+    else:
+        if not _QUERY_INT_RE.fullmatch(page_raw):
+            raise ApiProblem(400, "bad_page", "page 必须是从 1 开始的整数")
+        try:
+            page = int(page_raw)
+        except ValueError as exc:
+            raise ApiProblem(400, "bad_page", f"page 必须在 1..{MAX_PAGE} 之间") from exc
+        if page < 1 or page > MAX_PAGE:
+            raise ApiProblem(400, "bad_page", f"page 必须在 1..{MAX_PAGE} 之间")
+
+    return {
+        "name_folded": name_folded,
+        "chapter_id": chapter_id,
+        "chapter_cord": state.chapters[chapter_id]["cord"] if chapter_id is not None else None,
+        "page": page,
+    }
+
+
+def _query_character_rows(state: IndexState, *, chapter_cord: Optional[int],
+                          name_folded: str,
+                          allowed_qids: Optional[Sequence[int]] = None) -> List[Tuple[Any, Any, Any, Any]]:
+    """按索引 beats 聚合角色行数/去重任务数（只读现有表，不需要重建索引）。
+
+    allowed_qids 非 None 时在 GROUP BY 之前按完成集合过滤，保证 lines/quests/total 均为
+    限定范围内的统计（空集合由调用方直接返回空，绝不回退全库）。
+    """
+    allowed: Optional[Tuple[int, ...]] = (
+        None if allowed_qids is None else tuple(int(qid) for qid in allowed_qids)
+    )
+    where = ["b.kind IN (?, ?)", "b.speaker_fold <> ''"]
+    values: List[Any] = [int(CHARACTER_KINDS[0]), int(CHARACTER_KINDS[1])]
+    if chapter_cord is not None:
+        where.append("b.cord = ?")
+        values.append(int(chapter_cord))
+    if name_folded:
+        # instr 按字面子串匹配，避免 LIKE 的 %/_ 通配注入。
+        where.append("instr(b.speaker_fold, ?) > 0")
+        values.append(name_folded)
+    from_sql = "beats b"
+    if allowed is not None:
+        from_sql += f" JOIN temp.{PROGRESS_TEMP_TABLE} pq ON pq.qid = b.qid"
+    sql = (
+        "SELECT b.speaker_fold, MIN(b.speaker) AS name, COUNT(*) AS lines, "
+        "COUNT(DISTINCT b.qid) AS quests FROM " + from_sql + " WHERE "
+        + " AND ".join(where) + " GROUP BY b.speaker_fold"
+    )
+    try:
+        conn = _sqlite_connect_ro(state.db_path)
+    except sqlite3.Error as exc:
+        raise IndexUnavailable(f"索引无法打开: {exc}") from exc
+    try:
+        if allowed is not None:
+            _install_progress_filter(conn, allowed)
+        return conn.execute(sql, values).fetchall()
+    except sqlite3.Error as exc:
+        raise IndexUnavailable(f"索引读取失败: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _summarize_character_rows(
+    rows: Sequence[Sequence[Any]],
+) -> List[Tuple[str, str, int, int]]:
+    """过滤系统/占位说话人，并按 lines DESC、name ASC、speaker_fold ASC 稳定排序。"""
+    stats: List[Tuple[str, str, int, int]] = []
+    for row in rows:
+        fold = str(row[0])
+        name = str(row[1])
+        if not fold or is_excluded_character_name(name):
+            continue
+        stats.append((fold, name, int(row[2]), int(row[3])))
+    stats.sort(key=lambda item: (-item[2], item[1], item[0]))
+    return stats
+
+
+def _all_characters(state: IndexState) -> List[Tuple[str, str, int, int]]:
+    """无 chapter 参数时的全量角色统计；按当前不可变索引快照惰性缓存。"""
+    cached = state.characters_cache
+    if cached is not None:
+        return cached
+    rows = _query_character_rows(state, chapter_cord=None, name_folded="")
+    stats = _summarize_character_rows(rows)
+    state.characters_cache = stats
+    return stats
+
+
+def run_characters(state: IndexState, params: Dict[str, Any], *,
+                   allowed_qids: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+    """执行角色档案查询，返回契约 JSON 结构（不含 Flask 对象）。
+
+    allowed_qids 为 None 表示普通模式（可用全量缓存）；非 None 时在聚合前按完成集合过滤，
+    不使用未过滤缓存，空集合直接返回空，严禁回退全库。
+    """
+    name_folded = params["name_folded"]
+    chapter_cord = params["chapter_cord"]
+    page = params["page"]
+    allowed: Optional[Tuple[int, ...]] = (
+        None if allowed_qids is None else tuple(int(qid) for qid in allowed_qids)
+    )
+    if allowed is not None and not allowed:
+        return {"release": state.release, "version": state.version,
+                "total": 0, "page": page, "items": []}
+    if allowed is not None:
+        cache_key = (chapter_cord, name_folded, allowed)
+        cached_progress = state.characters_progress_cache.get(cache_key)
+        if cached_progress is None:
+            stats = _summarize_character_rows(
+                _query_character_rows(state, chapter_cord=chapter_cord, name_folded=name_folded,
+                                      allowed_qids=allowed)
+            )
+            if len(state.characters_progress_cache) >= CHARACTER_PROGRESS_CACHE_MAX:
+                state.characters_progress_cache.clear()
+            state.characters_progress_cache[cache_key] = stats
+        else:
+            stats = cached_progress
+    elif chapter_cord is None:
+        cached = state.characters_cache
+        if cached is not None:
+            stats = cached if not name_folded else [c for c in cached if name_folded in c[0]]
+        elif name_folded:
+            # 冷启动的按名查询直接带过滤聚合，避免为单个名字扫描全量分组。
+            stats = _summarize_character_rows(
+                _query_character_rows(state, chapter_cord=None, name_folded=name_folded)
+            )
+        else:
+            stats = _all_characters(state)
+    else:
+        stats = _summarize_character_rows(
+            _query_character_rows(state, chapter_cord=chapter_cord, name_folded=name_folded)
+        )
+    total = len(stats)
+    offset = (page - 1) * PAGE_SIZE
+    items: List[Dict[str, Any]] = []
+    if offset < total:
+        for _fold, name, lines, quests in stats[offset:offset + PAGE_SIZE]:
+            items.append({"name": name, "lines": int(lines), "quests": int(quests)})
     return {
         "release": state.release,
         "version": state.version,
@@ -1164,6 +1479,8 @@ def create_app(index_dir: Optional[str | Path] = None,
                     if origin in allowed_origins:
                         response.headers["Access-Control-Allow-Origin"] = origin
                         response.headers.add("Vary", "Origin")
+                response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                response.headers["Access-Control-Allow-Headers"] = "Content-Type"
         return response
 
     def _json_error(status: int, code: str, message: str):
@@ -1196,11 +1513,28 @@ def create_app(index_dir: Optional[str | Path] = None,
             return _json_error(500, "internal_error", "检索服务内部错误，请稍后重试")
         raise exc
 
-    @app.get("/api/story/search")
+    @app.route("/api/story/search", methods=["GET", "POST"])
     def story_search():
         state = manager.state()
         params = parse_search_params(request.args, state)
-        payload = run_search(state, params)
+        if request.method == "POST":
+            body = _read_progress_body()
+            allowed = parse_progress_payload(body, state)
+            payload = run_search(state, params, allowed_qids=allowed)
+        else:
+            payload = run_search(state, params)
+        return jsonify(payload)
+
+    @app.route("/api/story/characters", methods=["GET", "POST"])
+    def story_characters():
+        state = manager.state()
+        params = parse_characters_params(request.args, state)
+        if request.method == "POST":
+            body = _read_progress_body()
+            allowed = parse_progress_payload(body, state)
+            payload = run_characters(state, params, allowed_qids=allowed)
+        else:
+            payload = run_characters(state, params)
         return jsonify(payload)
 
     @app.get("/api/story/health")

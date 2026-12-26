@@ -185,6 +185,187 @@ def write_fake_translations(path: Path) -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# 合成测试替身：模拟 scripts/story_choices.py 的 export/verify CLI/输出契约
+# --------------------------------------------------------------------------- #
+
+FAKE_CHOICES = r'''#!/usr/bin/env python3
+import argparse, hashlib, json, os, sys
+from pathlib import Path
+
+HEADER = b"ffxiv-story-choices-v1\n"
+
+
+def load_story(story):
+    story = Path(story)
+    release = json.loads((story / "manifest.json").read_text(encoding="utf-8"))["release"]
+    cat = json.loads((story / release / "catalog.json").read_text(encoding="utf-8"))
+    qids = [q["id"] for ch in cat["chapters"] for q in ch["quests"]]
+    quests = {
+        qid: json.loads((story / release / "quests" / ("%d.json" % qid)).read_text(encoding="utf-8"))
+        for qid in qids
+    }
+    return story, release, qids, quests
+
+
+def canonical_int(text):
+    return isinstance(text, str) and text.isdigit() and str(int(text)) == text and int(text) >= 0
+
+
+def verify_tree(release, qids, quests, rel_dir):
+    rel_dir = Path(rel_dir)
+    if not rel_dir.is_dir():
+        raise ValueError("缺少选项 release 目录")
+    items = []
+    for p in rel_dir.iterdir():
+        if p.is_dir() or not p.is_file():
+            raise ValueError("选项目录存在异常条目: %s" % p.name)
+        if not p.name.endswith(".json") or not p.name[:-5].isdigit():
+            raise ValueError("选项文件名非法: %s" % p.name)
+        qid = int(p.name[:-5])
+        if qid <= 0 or ("%d.json" % qid) != p.name:
+            raise ValueError("选项文件名非法: %s" % p.name)
+        items.append((qid, p))
+    items.sort()
+    h = hashlib.sha256(HEADER)
+    files = lines = options = total_bytes = 0
+    qid_set = set(qids)
+    for qid, p in items:
+        if qid not in qid_set:
+            raise ValueError("选项文件对应任务不在 catalog: %s" % p.name)
+        raw = p.read_bytes()
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("选项文件不是有效 JSON: %s: %s" % (p.name, exc))
+        if not isinstance(obj, dict) or set(obj.keys()) != {"release", "questId", "lines"}:
+            raise ValueError("选项文件字段必须且只能为 release/questId/lines: %s" % p.name)
+        if obj.get("release") != release or obj.get("questId") != qid:
+            raise ValueError("选项文件元数据不匹配: %s" % p.name)
+        beats = quests[qid]["beats"]
+        lines_obj = obj.get("lines")
+        if not isinstance(lines_obj, dict) or not lines_obj:
+            raise ValueError("选项 lines 必须是非空对象: %s" % p.name)
+        for k, v in lines_obj.items():
+            if not canonical_int(k):
+                raise ValueError("选项 beat 键非法: %s :: %r" % (p.name, k))
+            bi = int(k)
+            if bi >= len(beats):
+                raise ValueError("选项 beat 越界: %s :: %s" % (p.name, k))
+            if beats[bi].get("kind") != 2:
+                raise ValueError("选项 beat 必须指向 kind2 题干: %s :: %s" % (p.name, k))
+            if not isinstance(v, list) or len(v) < 2:
+                raise ValueError("选项数组至少 2 项: %s :: %s" % (p.name, k))
+            for opt in v:
+                if not isinstance(opt, str) or not opt.strip():
+                    raise ValueError("选项文本必须非空: %s :: %s" % (p.name, k))
+                if "<" in opt:
+                    raise ValueError("选项文本不能含标记: %s :: %s" % (p.name, k))
+            if len(set(v)) != len(v):
+                raise ValueError("选项文本重复: %s :: %s" % (p.name, k))
+            options += len(v)
+        lines += len(lines_obj)
+        files += 1
+        total_bytes += len(raw)
+        h.update(p.name.encode("utf-8") + b"\0" + raw + b"\0")
+    return {"files": files, "lines": lines, "options": options, "bytes": total_bytes,
+            "digest": h.hexdigest()}
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "verify":
+    p = argparse.ArgumentParser()
+    p.add_argument("--story", required=True)
+    p.add_argument("--choices", default=None)
+    a = p.parse_args(sys.argv[2:])
+    story, release, qids, quests = load_story(a.story)
+    choices = Path(a.choices) if a.choices else story / "choices"
+    rel_dir = choices / release
+    try:
+        stats = verify_tree(release, qids, quests, rel_dir)
+    except Exception as exc:
+        print("选项校验失败: %s" % exc, file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"ok": True, "action": "verify-choices", "story": str(story),
+                      "release": release, "choices": str(choices), "release_dir": str(rel_dir),
+                      **stats}, ensure_ascii=False))
+    sys.exit(0)
+
+p = argparse.ArgumentParser()
+p.add_argument("--story", required=True)
+p.add_argument("--out", required=True)
+p.add_argument("--reader-out", default=None)
+p.add_argument("--mix", default=None)
+a = p.parse_args()
+if os.environ.get("FAKE_CH_FAIL"):
+    print("fake choices failure", file=sys.stderr)
+    sys.exit(3)
+mode = os.environ.get("FAKE_CH_MODE", "ok")
+story, release, qids, quests = load_story(a.story)
+out = Path(a.out)
+rel_dir = out / release
+rel_dir.mkdir(parents=True, exist_ok=True)
+target = None
+for qid in qids:
+    k2s = [bi for bi, b in enumerate(quests[qid]["beats"]) if b["kind"] == 2]
+    if k2s:
+        if target is None:
+            target = (qid, k2s[0], quests[qid]["beats"])
+        if mode == "empty":
+            continue
+        lines = {str(k2s[0]): ["是", "否"]}
+        obj = {"release": release, "questId": qid, "lines": lines}
+        raw = None
+        if qid == target[0]:
+            if mode == "bad_kind":
+                non2 = next(i for i, b in enumerate(quests[qid]["beats"]) if b["kind"] != 2)
+                obj["lines"] = {str(non2): ["是", "否"]}
+            elif mode == "bad_extra":
+                obj["extra"] = 1
+            elif mode == "bad_single":
+                obj["lines"] = {str(k2s[0]): ["是"]}
+            elif mode == "bad_dup":
+                obj["lines"] = {str(k2s[0]): ["是", "是"]}
+            elif mode == "bad_beat_oob":
+                obj["lines"] = {"999": ["是", "否"]}
+            elif mode == "bad_release":
+                obj["release"] = "other-release"
+            elif mode == "bad_json":
+                raw = b"{broken"
+            elif mode == "no_dir":
+                continue
+            elif mode == "summary_mismatch":
+                pass
+        if raw is None:
+            raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        (rel_dir / ("%d.json" % qid)).write_bytes(raw)
+if mode == "no_dir":
+    if rel_dir.exists():
+        for p in rel_dir.iterdir():
+            p.unlink()
+        rel_dir.rmdir()
+try:
+    stats = verify_tree(release, qids, quests, rel_dir)
+except Exception:
+    stats = {"files": 0, "lines": 0, "options": 0, "bytes": 0,
+             "digest": hashlib.sha256(HEADER).hexdigest()}
+summary = {"ok": True, "action": "choices", "story": str(story), "release": release,
+           "out": str(out), "release_dir": str(rel_dir)}
+summary.update(stats)
+if mode == "summary_mismatch":
+    summary["quest_files"] = stats["files"] + 1
+else:
+    summary["quests"] = len(qids)
+    summary["quest_files"] = stats["files"]
+    summary["quests_with_choices"] = stats["files"]
+print(json.dumps(summary, ensure_ascii=False))
+'''
+
+
+def write_fake_choices(path: Path) -> Path:
+    path.write_text(FAKE_CHOICES, encoding="utf-8")
+    return path
+
+
+# --------------------------------------------------------------------------- #
 # 测试辅助
 # --------------------------------------------------------------------------- #
 
@@ -208,8 +389,11 @@ class ReleaseTestBase(unittest.TestCase):
         self.root = self.tmp / "release-root"
         self.rd = write_rd_fixture(self.tmp / "rd")
         self.fake_tr = write_fake_translations(self.tmp / "fake_translations.py")
+        self.fake_ch = write_fake_choices(self.tmp / "fake_choices.py")
         self._saved_tr = sr.STORY_TRANSLATIONS_SCRIPT
         self.addCleanup(setattr, sr, "STORY_TRANSLATIONS_SCRIPT", self._saved_tr)
+        self._saved_ch = sr.STORY_CHOICES_SCRIPT
+        self.addCleanup(setattr, sr, "STORY_CHOICES_SCRIPT", self._saved_ch)
 
     def build(self, version="v1", extra=(), env=None, expect=0):
         rc, out, err = run_main(
@@ -268,7 +452,7 @@ class ReleaseTestBase(unittest.TestCase):
         self.assertEqual(self.symlink("index/releases"), "../current/index/releases")
         manifest = json.loads((self.root / "story" / "manifest.json").read_text(encoding="utf-8"))
         build = self.symlink("current").split("/", 1)[1]
-        self.assertEqual(manifest["release"], build.split("--tr-")[0])
+        self.assertEqual(manifest["release"], build.split("--tr-")[0].split("--ch-")[0])
         view = self.root / "versions" / build / "view"
         self.assertTrue(view.is_dir() and not view.is_symlink())
         self.assertEqual(os.readlink(str(view / "manifest.json")), "../story/manifest.json")
@@ -1011,6 +1195,278 @@ class HistoryAndRecoveryTests(ReleaseTestBase):
         else:
             self.assertEqual(rc, expect, "%s 预期退出码 %s；stderr:\n%s" % (sub, expect, err))
         return data, err
+
+
+class ChoicesBuildTests(ReleaseTestBase):
+    """task-44：--with-choices 版本命名/校验/历史视图/回滚/共存/旧布局兼容。"""
+
+    def test_choices_naming_verify_views_and_coexistence(self):
+        sr.STORY_CHOICES_SCRIPT = self.fake_ch
+        sr.STORY_TRANSLATIONS_SCRIPT = self.fake_tr
+        A, _ = self.build("v1")
+        R1 = A["release"]
+        self.assertEqual(A["build"], R1)
+        self.assertFalse(A["choices"]["enabled"])
+        self.assertIsNone(A["choices"]["digest"])
+        self.assertIsNone(A["choices"]["files"])
+        self.assertIsNone(A["choices"]["lines"])
+        self.assertIsNone(A["choices"]["options"])
+        self.assertIsNone(A["choices"]["bytes"])
+        self.assertFalse(A["translations"]["enabled"])
+        self.assert_current(A["build"], None)
+        self.assert_views()
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["choices"], {"enabled": False})
+        # 新版 view 即使无选项包也带一个空 choices 目录。
+        view_a = self.root / "versions" / A["build"] / "view"
+        self.assertTrue((view_a / "translations").is_dir())
+        self.assertTrue((view_a / "choices").is_dir())
+        self.assertEqual(list((view_a / "choices").iterdir()), [])
+        meta_a = json.loads((self.root / "versions" / A["build"] / "release.json").read_text(encoding="utf-8"))
+        self.assertFalse(meta_a["choices"]["enabled"])
+        self.assertIsNone(meta_a["choices"]["digest"])
+        # 仅选项包：build=R1--ch-<choices digest 前8位>；base/choices 同 release 并存。
+        B, _ = self.build("v1", ["--with-choices"])
+        self.assertEqual(B["build"], R1 + "--ch-" + B["choices"]["digest"][:8])
+        self.assertNotEqual(B["build"], A["build"])
+        self.assertTrue(B["choices"]["enabled"])
+        self.assertEqual(B["choices"]["files"], 1)
+        self.assertEqual(B["choices"]["lines"], 1)
+        self.assertEqual(B["choices"]["options"], 2)
+        self.assertGreater(B["choices"]["bytes"], 0)
+        self.assertFalse(B["translations"]["enabled"])
+        self.assert_current(B["build"], A["build"])
+        self.assert_views()
+        ch_file = self.root / "versions" / B["build"] / "story" / "choices" / B["release"] / "1001.json"
+        self.assertEqual(json.loads(ch_file.read_text(encoding="utf-8")),
+                         {"release": R1, "questId": 1001, "lines": {"8": ["是", "否"]}})
+        self.assertTrue((self.root / "story" / "choices" / R1 / "1001.json").is_file())
+        view_b = self.root / "versions" / B["build"] / "view"
+        self.assertEqual(os.readlink(str(view_b / "choices" / R1)),
+                         "../../../%s/story/choices/%s" % (B["build"], R1))
+        self.assertFalse((view_b / "translations" / R1).exists())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["choices"], B["choices"])
+        meta_b = json.loads((self.root / "versions" / B["build"] / "release.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta_b["choices"], B["choices"])
+        # 同时带译文+选项：release--tr-<tv>-<tr8>--ch-<ch8>；同 release 三种包并存。
+        C, _ = self.build("v1", ["--with-choices", "--with-translations",
+                                 "--translations-version", "7.58"],
+                          env={"FAKE_TR_MODE": "mono"})
+        self.assertEqual(
+            C["build"],
+            R1 + "--tr-7.58-" + C["translations"]["digest"][:8] + "--ch-" + C["choices"]["digest"][:8],
+        )
+        self.assertTrue(C["choices"]["enabled"])
+        self.assertTrue(C["translations"]["enabled"])
+        self.assert_current(C["build"], B["build"])
+        self.assert_views()
+        view_c = self.root / "versions" / C["build"] / "view"
+        self.assertEqual(os.readlink(str(view_c / "choices" / R1)),
+                         "../../../%s/story/choices/%s" % (C["build"], R1))
+        self.assertEqual(os.readlink(str(view_c / "translations" / R1)),
+                         "../../../%s/story/translations/%s" % (C["build"], R1))
+        self.assertTrue((self.root / "story" / "choices" / R1 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "translations" / R1 / "1001.json").is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["choices"], C["choices"])
+        self.assertEqual(v["translations"]["version"], "7.58")
+        # 第二个 release 的 choices+译文版本；当前 view 保留两 release 的选项/译文规范链接。
+        D, _ = self.build("v2", ["--with-choices", "--with-translations",
+                                 "--translations-version", "7.58"],
+                          env={"FAKE_TR_MODE": "mono"})
+        R2 = D["release"]
+        self.assertNotEqual(R1, R2)
+        self.assertEqual(
+            D["build"],
+            R2 + "--tr-7.58-" + D["translations"]["digest"][:8] + "--ch-" + D["choices"]["digest"][:8],
+        )
+        self.assert_current(D["build"], C["build"])
+        self.assert_views()
+        view_d = self.root / "versions" / D["build"] / "view"
+        self.assertEqual(os.readlink(str(view_d / "choices" / R2)),
+                         "../../../%s/story/choices/%s" % (D["build"], R2))
+        self.assertEqual(os.readlink(str(view_d / "choices" / R1)),
+                         "../../../%s/story/choices/%s" % (C["build"], R1))
+        self.assertEqual(os.readlink(str(view_d / "translations" / R1)),
+                         "../../../%s/story/translations/%s" % (C["build"], R1))
+        self.assertEqual(os.readlink(str(view_d / "translations" / R2)),
+                         "../../../%s/story/translations/%s" % (D["build"], R2))
+        self.assertTrue((self.root / "story" / "choices" / R1 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "choices" / R2 / "1001.json").is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 回滚到 C（R1 译文+选项）：R2 的 choices/译文仍作为历史链接保留。
+        rb, _ = self.run_cmd("rollback")
+        self.assertEqual(rb["build"], C["build"])
+        self.assert_current(C["build"], D["build"])
+        view_c2 = self.root / "versions" / C["build"] / "view"
+        self.assertEqual(os.readlink(str(view_c2 / "choices" / R2)),
+                         "../../../%s/story/choices/%s" % (D["build"], R2))
+        self.assertEqual(os.readlink(str(view_c2 / "choices" / R1)),
+                         "../../../%s/story/choices/%s" % (C["build"], R1))
+        self.assertTrue((self.root / "story" / "choices" / R1 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "choices" / R2 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "translations" / R1 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "translations" / R2 / "1001.json").is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 切到仅选项 build B（同 R1 无译文）：当前 release 跟随当前 build，R1 译文消失；
+        # R1 选项仍为 B 的选项，R2 历史 choices/译文保留。
+        self.run_cmd("activate", "--to", B["build"])
+        self.assert_current(B["build"], C["build"])
+        self.assertTrue((self.root / "story" / "choices" / R1 / "1001.json").is_file())
+        self.assertFalse((self.root / "story" / "translations" / R1 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "choices" / R2 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "translations" / R2 / "1001.json").is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 切到 base A（同 R1 无选项无译文）：当前 release 的 choices/译文均不暴露（404），
+        # 即使同 release 的 B/C 带选项/译文；R2 历史链接保留。
+        self.run_cmd("activate", "--to", A["build"])
+        self.assert_current(A["build"], B["build"])
+        self.assertFalse((self.root / "story" / "choices" / R1).exists())
+        self.assertFalse((self.root / "story" / "translations" / R1).exists())
+        self.assertTrue((self.root / "story" / "choices" / R2 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "translations" / R2 / "1001.json").is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # --no-activate 新 release 的选项包：不改 current/previous，但刷新当前视图纳入历史链接。
+        E, _ = self.build("v3", ["--with-choices", "--no-activate"])
+        R3 = E["release"]
+        self.assertEqual(E["build"], R3 + "--ch-" + E["choices"]["digest"][:8])
+        self.assertFalse(E["activated"])
+        self.assert_current(A["build"], B["build"])
+        self.assertTrue((self.root / "story" / "choices" / R3 / "1001.json").is_file())
+        self.assertTrue((self.root / "story" / "choices" / R2 / "1001.json").is_file())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+
+    def test_empty_choices_package_valid_and_old_layout_compatible(self):
+        sr.STORY_CHOICES_SCRIPT = self.fake_ch
+        A, _ = self.build("v1")
+        R1 = A["release"]
+        # 模拟 task-44 之前的旧版本/旧视图：release.json 无 choices 字段、view 无 choices 目录。
+        meta_path = self.root / "versions" / A["build"] / "release.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.pop("choices", None)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        shutil.rmtree(self.root / "versions" / A["build"] / "view" / "choices")
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["choices"], {"enabled": False})
+        st, _ = self.status()
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["builds"][0]["choices"]["enabled"], False)
+        # 旧布局仍可回滚/激活/修复。
+        self.run_cmd("activate", "--to", A["build"])
+        self.run_cmd("repair")
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 空选项包：合法启用（files=0/lines=0/options=0），与 disabled 区分（build 名/元数据/视图链接）。
+        B, _ = self.build("v1", ["--with-choices"], env={"FAKE_CH_MODE": "empty"})
+        self.assertEqual(B["build"], R1 + "--ch-" + B["choices"]["digest"][:8])
+        self.assertTrue(B["choices"]["enabled"])
+        self.assertEqual(B["choices"]["files"], 0)
+        self.assertEqual(B["choices"]["lines"], 0)
+        self.assertEqual(B["choices"]["options"], 0)
+        self.assertEqual(B["choices"]["bytes"], 0)
+        self.assertEqual(B["build"], R1 + "--ch-" + __import__("hashlib").sha256(
+            b"ffxiv-story-choices-v1\n").hexdigest()[:8])
+        self.assert_current(B["build"], A["build"])
+        self.assertTrue((self.root / "versions" / B["build"] / "view" / "choices" / R1).is_symlink())
+        self.assertTrue((self.root / "story" / "choices" / R1).is_dir())
+        self.assertEqual(list((self.root / "story" / "choices" / R1).iterdir()), [])
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertEqual(v["choices"]["files"], 0)
+        # base 与空选项包并存；回滚 base 时当前 release 的 choices 链接消失（不误暴露空目录）。
+        rb, _ = self.run_cmd("rollback")
+        self.assertEqual(rb["build"], A["build"])
+        self.assertFalse((self.root / "story" / "choices" / R1).exists())
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+
+    def test_choices_failure_isolation_corruption_and_view_repair(self):
+        sr.STORY_CHOICES_SCRIPT = self.fake_ch
+        A, _ = self.build("v1")
+        R1 = A["release"]
+        # 非法参数组合：--translations-version 仍只允许配合 --with-translations；
+        # --reader-out/--mix 需至少一个可选包开关。
+        for extra, needle in [
+            (["--with-choices", "--translations-version", "7.58"], "translations-version"),
+            (["--with-choices", "--with-translations"], "translations-version"),
+            (["--reader-out", str(self.tmp)], "reader-out"),
+            (["--mix", str(self.tmp)], "mix"),
+        ]:
+            rc, _, err = run_main(["build", "--root", str(self.root), "--version", "v2",
+                                   "--source", str(self.rd), *extra])
+            self.assertNotEqual(rc, 0, extra)
+            self.assertIn(needle, err, extra)
+        self.assert_current(A["build"], None)
+        self.assertEqual(self.builds(), [A["build"]])
+        self.assertEqual(self.staging_left(), [])
+        # 生成器失败/输出损坏/摘要不一致：一律失败隔离，不发布版本、不改 current/previous。
+        envs = [
+            {"FAKE_CH_FAIL": "1"},
+            {"FAKE_CH_MODE": "bad_kind"},
+            {"FAKE_CH_MODE": "bad_extra"},
+            {"FAKE_CH_MODE": "bad_single"},
+            {"FAKE_CH_MODE": "bad_dup"},
+            {"FAKE_CH_MODE": "bad_json"},
+            {"FAKE_CH_MODE": "bad_beat_oob"},
+            {"FAKE_CH_MODE": "bad_release"},
+            {"FAKE_CH_MODE": "no_dir"},
+            {"FAKE_CH_MODE": "summary_mismatch"},
+        ]
+        for env in envs:
+            with self.subTest(env=env):
+                self.build("v2", ["--with-choices"], env=env, expect=1)
+                self.assert_current(A["build"], None)
+                self.assertEqual(self.builds(), [A["build"]])
+                self.assertEqual(self.staging_left(), [])
+                self.assert_views()
+                v, _ = self.verify()
+                self.assertTrue(v["ok"])
+        # 失败后正常选项构建仍成功，证明 staging/校验可恢复。
+        B, _ = self.build("v2", ["--with-choices"])
+        self.assert_current(B["build"], A["build"])
+        self.assert_views()
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        # 损坏当前版本的选项文件：verify 失败（JSON/选项校验），但不影响回滚到完好的 base。
+        ch_file = self.root / "versions" / B["build"] / "story" / "choices" / B["release"] / "1001.json"
+        ch_file.write_text("{broken", encoding="utf-8")
+        data, _err = self.verify(expect=1)
+        self.assertFalse(data["ok"])
+        self.assertIn("选项", (data.get("target_error") or "") + (data.get("view_error") or ""))
+        rb, _ = self.run_cmd("rollback")
+        self.assertEqual(rb["build"], A["build"])
+        self.assert_current(A["build"], B["build"])
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        rc, _, err = run_main(["activate", "--root", str(self.root), "--to", B["build"]])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("选项", err)
+        self.assert_current(A["build"], B["build"])
+        # 重新构建完好选项版本 C；篡改稳定视图中的 choices 链接 → verify/activate 拒绝，repair 可修。
+        C, _ = self.build("v3", ["--with-choices"])
+        self.assert_current(C["build"], A["build"])
+        view_link = self.root / "versions" / C["build"] / "view" / "choices" / C["release"]
+        os.unlink(str(view_link))
+        os.symlink("../../does-not-exist", str(view_link))
+        data, _err = self.verify(expect=1)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["views_ok"])
+        self.assertIn("choices", data.get("view_error") or "")
+        rp, _ = self.run_cmd("repair")
+        self.assertTrue(rp["ok"])
+        v, _ = self.verify()
+        self.assertTrue(v["ok"])
+        self.assertTrue((self.root / "story" / "choices" / C["release"] / "1001.json").is_file())
 
 
 if __name__ == "__main__":

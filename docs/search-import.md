@@ -244,3 +244,37 @@ python3 -m unittest discover -s scripts -p 'test_import_version.py' -v
 - 测试全程离线：不联网、不连任何实际数据库；数据库路径全部用内存 Fake（可按阶段注入失败：写入第 N 批、建索引、`RENAME`、`versions` 插入、锁被占用、连接失败等）。
 - 覆盖：语言/版本/表名校验；13 目录与路径；CSV 错误/重复/空行；预检不读配置/不连库；显式 `--config`；已有表/版本拒绝；并发锁；各阶段失败的清理/未注册表恢复；预检后数据变化；CLI 接线；真实数据预检（`../ffxiv-datamining-mixed/chs` 不存在时自动跳过）。
 - 单测不读取 `scripts/config.txt` 或 `apis/config.txt`，测试内临时配置仅位于 `/tmp` 并自动清理。
+
+## 11. 旧搜索接口（`apis/app.py`）实测边界与检索方式
+
+> 实测范围（2026-12-26）：隔离 MySQL **8.4.13**（官方 `repo.mysql.com` APT 包，临时实例、回环随机端口、独立 datadir/配置，非现有/生产库）+ 用 `scripts/import_version.py` 导入 `ffxiv-datamining-mixed/{chs,en,ja}` 的 6 个真实样例 CSV（`quest/014/BanAll010_01465.csv`、`quest/000/ManFst000_00083.csv`、`cut_scene/022/VoiceMan_02200.csv`、`custom/000/CmnBhtEnterLv020St0003_00013.csv`、`dungeon/000/DungeonHalatali_00000.csv`、`content/DeepDungeon2Achievement.csv`；CN 474 / JP 433 / EN 432 行）。旧后端（gunicorn 1 worker × gthread 4）真实 HTTP 回归覆盖：版本/语言元信息、4 种搜索模式（相似自然语言、`include` 关键词包含、`exact` 短语精确、`strict_exact` 严格等值）三语、分页、上下文（`data_by_path` / `data_around_path_and_id` / `multi_language_data_by_path_and_id` / `multi_language_data_around_name`）、常见 400/404 错误映射；共 208 项检查全部通过，0 个 5xx/Traceback。以下数字为**样例实测口径**，不是全量生产库统计。
+
+### 11.1 关键词长度下限：`data` 至少 2 个字符
+
+- 旧后端入口护栏 `MIN_DATA_LEN = 2`（`apis/app.py:74,252`）在校验路由参数前直接短路：`data` 折叠后长度 < 2 时返回 **HTTP 200 空结果**（`{"data":[],...}`），路由内部 `include_*`/`exact_*` 的 `<2` 分支不会被执行。
+- 样例实测：`include_multi_data_by_data?data=海&language=cn&version=7.58...` 返回 `200, total=0`；而同一 `cn_7_58` 中 `data LIKE '%海%'` 有 **28** 行。
+- 因此旧接口搜索 **1 个汉字/1 个字符必须改用 2.0 的 `GET /api/story/search?q=...`**（独立 SQLite FTS5 索引，1 字符起有效）；旧接口请把 `data` 保持 ≥2 字符或改用 2.0 接口。
+
+### 11.2 “短语精确”边界：MySQL ngram token 短语，不是任意标点子串
+
+- `exact_multi_data_by_data` / `exact_multi_language_data_by_data` 对 `len(data)>=2` 使用 `MATCH(data) AGAINST('"<data>"' IN BOOLEAN MODE)`；MySQL ngram 分词会切分标点/换行，带标点或跨行的整句不会按任意子串命中。
+- 样例实测（CN）：`data=母水晶的祝福` 命中 `quest/000/ManFst000_00083.csv` 的 id=48；但整句 `data=海德林，一颗充满活力的行星`（含中文逗号）返回 `total=0`，直连 SQL 同样为 0，而 `data LIKE '%海德林，一颗充满活力的行星%'` 为 1。EN `vibrant planet blessed`、JP `母なるクリスタルの加護` 等无标点子串正常命中。
+- `strict_exact_data_by_data` / `strict_exact_multi_language_data_by_data` 是整段 `data` 完全等值（含标点、换行、`<...>` 标记），适合按完整原文行精确查找，不适用于只输入句子片段。
+- 建议：用旧“短语精确”时输入**连续无标点子串**（不要带逗号/句号/换行）；要跨标点或整句匹配，请使用下方 `include` 模式或 2.0 `/api/story/search`。
+
+### 11.3 按场景选择检索方式
+
+| 目标 | 推荐接口 | 注意 |
+|---|---|---|
+| 1 字/1 字符、多标点、整句子串 | **2.0** `GET /api/story/search?q=...&speaker=...&chapter=...` | SQLite FTS5 子串折叠匹配；旧接口 `data<2` 字直接返回空 |
+| 多个关键词/宽松包含 | `include_multi_data_by_data` / `include_multi_language_data_by_data` | 自然语言模式；`data` ≥2 字符；三语 `data` 数组按 `(path,id)` 对齐 |
+| 连续无标点短语 | `exact_multi_data_by_data` / `exact_multi_language_data_by_data` | 查询无标点子串；避开逗号/换行；标点整句会 0 命中 |
+| 整段原文精确命中 | `strict_exact_data_by_data` / `strict_exact_multi_language_data_by_data` | `data` 与库内整段完全相等（含换行/标记）；前者需同时传 `language/version` 与 `languages/versions` |
+| 相关度/相似 | `data_by_data` / `multi_data_by_data` / `multi_language_data_by_data` | 自然语言相关度；短词可能因 ngram 命中多条（如 JP `ハイデリン` 也会命中含 `リン` 的行） |
+| 按文件/上下文定位 | `data_by_path`、`data_around_path_and_id`、`multi_language_data_by_path_and_id`、`multi_language_data_around_name` | 见 11.4 |
+
+### 11.4 上下文接口的 `near_range` 与顺序
+
+- `data_around_path_and_id`：**未指定 `near_range`** 时沿用旧后端配置 `[api] near_range`；**显式 `near_range=0`** 只返回当前 `(path,id)` 这一行（旧实现把 0 当未指定回退配置，已修复并补单测 `test_data_around_path_and_id_zero_near_range_only_current`）；显式非零值按 `data_by_path` 返回结果中的当前行位置向前/后各取 N 行。
+- `multi_language_data_around_name` 的 `near_range` 默认 **10**（不走 `[api] near_range` 配置），显式 0 时仅保留同 `id` 行；其 SQL 以 `path` 且 `id BETWEEN 当前id-N AND 当前id+N` 取邻域，与 `data_around_path_and_id` 的“结果位置 ±N”口径不同。
+- `data_by_path` / `data_around_path_and_id` 查询未写 `ORDER BY`，当前 MySQL 返回顺序通常为索引/主键序（本次样例按 id 升序），跨库迁移或依赖邻居顺序前请复核；本样例以三语共有的 `quest/000/ManFst000_00083.csv` 等文件做多语言断言（`BanAll010_01465` 在 CN/EN/JA 行数分别为 53/11/11，属样例数据本身差异）。

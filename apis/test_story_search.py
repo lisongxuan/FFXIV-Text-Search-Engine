@@ -102,6 +102,94 @@ def fixture_spec():
     return chapters, quests
 
 
+def characters_fixture_spec():
+    """Return (catalog_chapters, quests) for /api/story/characters tests.
+
+    Includes kind 3/8 speakers, system/placeholder/blank speakers, non-3/8 kinds,
+    chapter boundaries, $name substring cases, and 25 one-line extras so pagination
+    (20/page) and stable tie ordering are exercised.
+    """
+    chapters = [
+        {"id": 1, "title": "主线第一章", "quests": [101, 102]},
+        {"id": 2, "title": "主线第二章", "quests": [201]},
+        {"id": 10001, "title": "分类篇", "quests": [301]},
+    ]
+    q101 = [
+        (5, "", "任务甲"),
+        (3, "阿尔菲诺", "甲A1"),
+        (3, "阿尔菲诺", "甲A2"),
+        (3, "阿尔菲诺", "甲A3"),
+        (8, "阿尔菲诺", "甲A4"),
+        (8, "雅·修特拉", "甲Y1"),
+        (3, "雅·修特拉", "甲Y2"),
+        (3, "测试员", "甲T1"),
+        (3, "测试员", "甲T2"),
+        (8, "测试员", "甲T3"),
+        (3, "其他角色", "甲O1"),
+        (3, "ALICE", "甲E1"),
+        (3, "高个子的水妖族？", "甲W1"),
+        (8, "●アルディス", "甲B1"),
+        (3, "SAILORPANICVOICEA", "甲S1"),
+        # 以下说话人应被过滤（系统/占位/纯符号/非 3/8/空文本占位等）
+        (3, "方形通用系统", "系统甲1"),
+        (3, "训练系统", "系统甲2"),
+        (8, "SYSTEM_NONE_VOICE", "占位语音1"),
+        (8, "SYSTEM", "系统旁白"),
+        (8, "SYSTEM_000", "系统编号"),
+        (8, "SONGALAMHIGO_NONE_VOICE", "占位歌"),
+        (8, "ANNOUNCE", "播报"),
+        (3, "MYSTERYVOICE", "神秘声音"),
+        (8, "旁白", "旁白叙述"),
+        (8, "LYSENARRATION", "旁白叙述2"),
+        (8, "ARUHNSENNA_000_001", "内部占位"),
+        (3, "？？？", "纯符号说话人"),
+        (3, "", "空白说话人"),
+        (3, "   ", "空白说话人2"),
+        (0, "记录员", "日志正文"),
+        (1, "任务员", "待办正文"),
+        (2, "选项员", "选项正文"),
+        (3, "系统", "删除"),                    # 文本占位 + 系统说话人
+        (3, "占位角色", "（★未使用／削除予定★）"),  # 文本占位不入索引
+        (3, "可疑占位", "空栏"),                 # 精确占位不入索引
+    ]
+    for i in range(1, 26):
+        q101.append((3, f"配角{i:02d}", f"群演台词{i:02d}"))
+    q102 = [
+        (5, "", "任务乙"),
+        (3, "阿尔菲诺", "乙A5"),
+        (8, "雅·修特拉", "乙Y3"),
+        (3, "测试员", "乙T4"),
+        (3, "其他角色", "乙O2"),
+        (3, "ALICE", "乙E2"),
+        (3, "高个子的水妖族？", "乙W2"),
+        (3, "方形通用系统", "系统乙1"),
+        (0, "记录员", "日志正文2"),
+    ]
+    q201 = [
+        (5, "", "任务丙"),
+        (3, "阿尔菲诺", "丙A6"),
+        (3, "雅·修特拉", "丙Y4"),
+        (8, "雅·修特拉", "丙Y5"),
+        (3, "其他角色", "丙O3"),
+    ]
+    q301 = [
+        (5, "", "分类任务"),
+        (3, "阿尔菲诺", "分类A7"),
+        (8, "测试员", "分类T5"),
+    ]
+    quests = {
+        101: {"name": "任务甲", "sheet": "quest/001/Char001_00001",
+              "beats": [{"kind": k, "speaker": s, "text": t} for k, s, t in q101]},
+        102: {"name": "任务乙", "sheet": "quest/001/Char001_00002",
+              "beats": [{"kind": k, "speaker": s, "text": t} for k, s, t in q102]},
+        201: {"name": "任务丙", "sheet": "quest/002/Char001_00003",
+              "beats": [{"kind": k, "speaker": s, "text": t} for k, s, t in q201]},
+        301: {"name": "分类任务", "sheet": "quest/003/Char001_00004",
+              "beats": [{"kind": k, "speaker": s, "text": t} for k, s, t in q301]},
+    }
+    return chapters, quests
+
+
 def write_package(root: Path, release: str = "rel-one", version: str = "7.0.0",
                   chapters=None, quests=None) -> Path:
     if chapters is None or quests is None:
@@ -170,6 +258,29 @@ class PureFunctionTests(unittest.TestCase):
         for text in legit:
             with self.subTest(text=text):
                 self.assertFalse(ss.is_confirmed_placeholder(text))
+
+    def test_character_name_filter(self):
+        excluded = [
+            "", "   ", "？？？", "●",
+            "方形通用系统", "训练系统", "系统",
+            "SYSTEM", "SYSTEM_000", "SYSTEM_NONE_VOICE",
+            "SONGALAMHIGO_NONE_VOICE",
+            "ANNOUNCE", "MYSTERYVOICE", "旁白", "LYSENARRATION", "NARRATION",
+            "ARUHNSENNA_000_001", "METEM_000_200", "VARIS_900_003",
+            "空栏", "删除", "（★未使用／削除予定★）",
+        ]
+        for name in excluded:
+            with self.subTest(name=name):
+                self.assertTrue(ss.is_excluded_character_name(name))
+        legit = [
+            "阿尔菲诺", "雅·修特拉", "高个子的水妖族？", "●アルディス",
+            "LAHABREAEORZEA", "HYDAELYN", "SAILORPANICVOICEA",
+            "2B", "N-7000", "第789团辅祭 巴戈", "ALICE", "配角01",
+            "M-017", "Omega", "refugee",
+        ]
+        for name in legit:
+            with self.subTest(name=name):
+                self.assertFalse(ss.is_excluded_character_name(name))
 
 
 # --------------------------------------------------------------------------- #
@@ -792,7 +903,7 @@ class ApiContractTests(unittest.TestCase):
         # 只有 speaker 空、q 有效时可搜。
         self.assert_ok(self.get(q="水晶", speaker="   "), total=9)
         # 未知 HTTP 方法 / 路径返回 JSON 错误。
-        resp = self.client.post("/api/story/search", query_string={"q": "水晶"})
+        resp = self.client.put("/api/story/search", query_string={"q": "水晶"})
         self.assertEqual(resp.status_code, 405)
         self.assertEqual(resp.get_json()["code"], "method_not_allowed")
         resp = self.client.get("/api/story/unknown")
@@ -800,6 +911,212 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(resp.get_json()["code"], "not_found")
         # 成功响应字段顺序/类型见 assert_ok；错误响应包含前端读取的 message。
         self.assertIn("message", self.get(q="").get_json())
+
+    # ---- 限定“只看已完成”模式（同 URL POST） ----
+
+    def post_progress(self, path, body=None, *, params=None, raw=None,
+                      content_type="application/json"):
+        if raw is not None:
+            data = raw
+        elif body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        else:
+            data = b""
+        return self.client.post(path, query_string=params or {}, data=data,
+                                content_type=content_type)
+
+    def test_progress_mode_search_filters_before_count_and_pagination(self):
+        rel = "rel-one"
+
+        def post(quest_ids, **params):
+            params.setdefault("q", "水晶")
+            return self.post_progress(
+                "/api/story/search",
+                {"release": rel, "questIds": quest_ids},
+                params=params,
+            )
+
+        base = self.assert_ok(self.get(q="水晶"), total=9)
+        # 空数组：200 同包络、total=0、items=[]，绝不回退全库（GET 仍是 9）。
+        empty = self.assert_ok(post([]), total=0)
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(empty["release"], "rel-one")
+        self.assertEqual(empty["version"], "7.0.0")
+        self.assertEqual(self.assert_ok(self.get(q="水晶"), total=9)["total"], 9)
+        # 任务子集：total/items 只包含已完成任务。
+        d101 = self.assert_ok(post([101]), total=6)
+        self.assertEqual(self.ids(d101), [(101, 1), (101, 2), (101, 7), (101, 8),
+                                          (101, 17), (101, 21)])
+        self.assertEqual(self.ids(self.assert_ok(post([103]), total=2)),
+                         [(103, 1), (103, 2)])
+        self.assertEqual(self.ids(self.assert_ok(post([201]), total=1)), [(201, 1)])
+        self.assertEqual(self.assert_ok(post([102]), total=0)["items"], [])
+        self.assertEqual(self.assert_ok(post([101, 201]), total=7)["total"], 7)
+        # questIds 顺序无关、重复去重、额外字段忽略。
+        dup = self.assert_ok(post([201, 101, 101]), total=7)
+        self.assertEqual(dup["items"], self.assert_ok(post([101, 201]), total=7)["items"])
+        extra = self.post_progress("/api/story/search",
+                                   {"release": rel, "questIds": [101], "foo": "bar"},
+                                   params={"q": "水晶"})
+        self.assertEqual(self.assert_ok(extra, total=6)["total"], 6)
+        # 全部任务：结果与普通 GET 完全一致（不是忽略过滤，而是集合确实全选）。
+        all_d = self.assert_ok(post([101, 102, 103, 201]), total=9)
+        self.assertEqual(all_d["items"], base["items"])
+        # 关键：过滤发生在 COUNT/分页之前（q=重复测试 全量 46 → 只完成 102 时 45）。
+        qrep = "重复测试"
+        p1 = self.assert_ok(post([102], q=qrep, page=1), total=45, page=1)
+        p2 = self.assert_ok(post([102], q=qrep, page=2), total=45, page=2)
+        p3 = self.assert_ok(post([102], q=qrep, page=3), total=45, page=3)
+        p4 = self.assert_ok(post([102], q=qrep, page=4), total=45, page=4)
+        self.assertEqual([len(p1["items"]), len(p2["items"]), len(p3["items"]),
+                          len(p4["items"])], [20, 20, 5, 0])
+        self.assertEqual(self.ids(p1) + self.ids(p2) + self.ids(p3),
+                         [(102, i) for i in range(45)])
+        self.assertEqual(self.ids(self.assert_ok(post([201], q=qrep), total=1)),
+                         [(201, 2)])
+        both = self.assert_ok(post([102, 201], q=qrep, page=3), total=46, page=3)
+        self.assertEqual(len(both["items"]), 6)
+        # 过滤后第 3 页应等价于未过滤第 3 页（102 共 45 条 + 201 共 1 条）。
+        self.assertEqual(both["items"], self.assert_ok(
+            self.get(q=qrep, page=3), total=46, page=3)["items"])
+        # 与 speaker/chapter 组合取交集。
+        both_filters = self.assert_ok(
+            post([101], q="水晶", speaker="阿尔菲诺", chapter=1), total=2)
+        self.assertEqual(self.ids(both_filters), [(101, 1), (101, 2)])
+        self.assertEqual(self.assert_ok(
+            post([101], q="水晶", speaker="雅·修特拉"), total=2)["total"], 2)
+        self.assertEqual(self.assert_ok(post([103], q="水晶", chapter=1), total=0)["items"], [])
+        self.assertEqual(self.ids(self.assert_ok(
+            post([103], q="水晶", chapter=2), total=2)), [(103, 1), (103, 2)])
+        # POST 响应头与 CORS。
+        r = post([101])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertIn("POST", r.headers.get("Access-Control-Allow-Methods", ""))
+        self.assertIn("Content-Type", r.headers.get("Access-Control-Allow-Headers", ""))
+
+    def test_progress_post_errors_never_fallback_and_options_cors(self):
+        rel = "rel-one"
+        endpoints = [
+            ("/api/story/search", {"q": "水晶"}),
+            ("/api/story/characters", {}),
+        ]
+        valid_ids = [101]
+        for path, params in endpoints:
+            with self.subTest(endpoint=path):
+                # Content-Type 非 JSON → 415；不得当普通 GET/全库处理。
+                r = self.post_progress(path, {"release": rel, "questIds": valid_ids},
+                                       params=params, content_type="text/plain")
+                self.assertEqual(r.status_code, 415)
+                self.assertEqual(r.get_json()["code"], "unsupported_media_type")
+                # 空/非法 JSON/非对象 body → 400 bad_body。
+                for raw in (b"", b"{", b"[]", b'"x"', b"null", b"1"):
+                    r = self.post_progress(path, raw=raw, params=params)
+                    self.assertEqual(r.status_code, 400, raw)
+                    self.assertEqual(r.get_json()["code"], "bad_body", raw)
+                # release 缺失/类型/格式非法 → 400 bad_release。
+                for body in (
+                    {"questIds": valid_ids},
+                    {"release": None, "questIds": valid_ids},
+                    {"release": 123, "questIds": valid_ids},
+                    {"release": "", "questIds": valid_ids},
+                    {"release": "bad release!", "questIds": valid_ids},
+                ):
+                    r = self.post_progress(path, body, params=params)
+                    self.assertEqual(r.status_code, 400, body)
+                    self.assertEqual(r.get_json()["code"], "bad_release", body)
+                # release 不匹配（过期）→ 409 stale_release；空数组也拒绝，不能回退全库。
+                for ids in (valid_ids, []):
+                    r = self.post_progress(path, {"release": "rel-old", "questIds": ids},
+                                           params=params)
+                    self.assertEqual(r.status_code, 409, ids)
+                    payload = r.get_json()
+                    self.assertEqual(payload["code"], "stale_release")
+                    self.assertEqual(list(payload.keys()), ["message", "code"])
+                    self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+                # questIds 缺失/非数组 → 400 bad_quest_ids。
+                for body in (
+                    {"release": rel},
+                    {"release": rel, "questIds": None},
+                    {"release": rel, "questIds": "101"},
+                    {"release": rel, "questIds": 101},
+                    {"release": rel, "questIds": {"101": True}},
+                ):
+                    r = self.post_progress(path, body, params=params)
+                    self.assertEqual(r.status_code, 400, body)
+                    self.assertEqual(r.get_json()["code"], "bad_quest_ids", body)
+                # 非法元素：bool/float/string/0/负数/非安全整数/不存在 ID → 400。
+                for bad_id in (True, 101.0, "101", 0, -1, 2 ** 53, 10 ** 100, 999999, 1):
+                    r = self.post_progress(
+                        path, {"release": rel, "questIds": [101, bad_id]}, params=params)
+                    self.assertEqual(r.status_code, 400, bad_id)
+                    self.assertEqual(r.get_json()["code"], "bad_quest_ids", bad_id)
+                # 空数组合法 → 200 total=0、items=[]；page 回显；release/version 正确。
+                r = self.post_progress(path, {"release": rel, "questIds": []},
+                                       params={**params, "page": 2})
+                self.assertEqual(r.status_code, 200)
+                data = r.get_json()
+                self.assertEqual(data["release"], "rel-one")
+                self.assertEqual(data["version"], "7.0.0")
+                self.assertEqual(data["total"], 0)
+                self.assertEqual(data["page"], 2)
+                self.assertEqual(data["items"], [])
+                # 超 1 MiB → 413 payload_too_large（不解析/不查询全库）。
+                huge = b'{"release":"rel-one","questIds":[' + b" " * (ss.MAX_PROGRESS_BODY_BYTES + 64) + b"]}"
+                r = self.post_progress(path, raw=huge, params=params)
+                self.assertEqual(r.status_code, 413)
+                self.assertEqual(r.get_json()["code"], "payload_too_large")
+                # 有合法 body 时，原 query 参数校验仍生效（不会被 body 短路成全库）。
+                if path.endswith("/search"):
+                    r = self.post_progress(path, {"release": rel, "questIds": []}, params={})
+                    self.assertEqual(r.status_code, 400)
+                    self.assertEqual(r.get_json()["code"], "missing_query")
+                    for bad_params, code in (
+                        ({"q": "水晶", "page": 0}, "bad_page"),
+                        ({"q": "水晶", "page": "1000000001"}, "bad_page"),
+                        ({"q": "水晶", "page": "9" * 5000}, "bad_page"),
+                        ({"q": "水晶", "chapter": "abc"}, "bad_chapter"),
+                        ({"q": "水晶", "chapter": "999999"}, "bad_chapter"),
+                        ({"q": "水晶", "chapter": "9" * 5000}, "bad_chapter"),
+                    ):
+                        r = self.post_progress(path, {"release": rel, "questIds": [101]},
+                                               params=bad_params)
+                        self.assertEqual(r.status_code, 400, bad_params)
+                        self.assertEqual(r.get_json()["code"], code, bad_params)
+                else:
+                    for bad_params, code in (
+                        ({"page": 0}, "bad_page"),
+                        ({"page": "1000000001"}, "bad_page"),
+                        ({"chapter": "abc"}, "bad_chapter"),
+                        ({"chapter": "999999"}, "bad_chapter"),
+                        ({"name": "名" * 101}, "name_too_long"),
+                    ):
+                        r = self.post_progress(path, {"release": rel, "questIds": [101]},
+                                               params=bad_params)
+                        self.assertEqual(r.status_code, 400, bad_params)
+                        self.assertEqual(r.get_json()["code"], code, bad_params)
+                # 错误响应均为 JSON {message, code}。
+                r = self.post_progress(path, {"release": "rel-old", "questIds": []},
+                                       params=params)
+                payload = r.get_json()
+                self.assertEqual(set(payload.keys()), {"message", "code"})
+                self.assertTrue(payload["message"])
+                self.assertEqual(r.headers["Content-Type"], "application/json")
+        # 所有错误/空集之后普通 GET 仍正常，且全库未被污染或回退。
+        self.assert_ok(self.get(q="水晶"), total=9)
+        self.assertEqual(self.client.get("/api/story/characters").status_code, 200)
+        # OPTIONS 预检：允许 POST + Content-Type。
+        pre = self.client.options(
+            "/api/story/search",
+            headers={"Origin": "http://example.test",
+                     "Access-Control-Request-Method": "POST",
+                     "Access-Control-Request-Headers": "content-type"},
+        )
+        self.assertEqual(pre.status_code, 200)
+        self.assertEqual(pre.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertIn("POST", pre.headers.get("Access-Control-Allow-Methods", ""))
+        self.assertIn("Content-Type", pre.headers.get("Access-Control-Allow-Headers", ""))
 
     def test_health_and_cors(self):
         r = self.client.get("/api/story/health")
@@ -815,6 +1132,358 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(r.headers.get("Vary"), "Origin")
         r = c2.get("/api/story/search?q=水晶", headers={"Origin": "http://other.test"})
         self.assertIsNone(r.headers.get("Access-Control-Allow-Origin"))
+
+
+class CharacterApiTests(unittest.TestCase):
+    """GET /api/story/characters：角色档案聚合、过滤、章节/名字/分页契约。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="story-characters-api-"))
+        chapters, quests = characters_fixture_spec()
+        cls.story = write_package(cls.tmp, "rel-chars", "7.1.0", chapters=chapters, quests=quests)
+        cls.index_dir = cls.tmp / "index"
+        ss.build_index(cls.story, cls.index_dir)
+        cls.app = ss.create_app(index_dir=cls.index_dir)
+        cls.client = cls.app.test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(str(cls.tmp), ignore_errors=True)
+
+    def get(self, **params):
+        return self.client.get("/api/story/characters", query_string=params)
+
+    def assert_characters(self, resp, total=None, page=1):
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertEqual(resp.headers["Content-Type"], "application/json")
+        self.assertEqual(resp.headers["Cache-Control"], "no-store")
+        data = resp.get_json()
+        self.assertEqual(list(data.keys()), ["release", "version", "total", "page", "items"])
+        self.assertEqual(data["release"], "rel-chars")
+        self.assertEqual(data["version"], "7.1.0")
+        self.assertEqual(data["page"], page)
+        if total is not None:
+            self.assertEqual(data["total"], total)
+        for it in data["items"]:
+            self.assertEqual(list(it.keys()), ["name", "lines", "quests"])
+            self.assertIsInstance(it["name"], str)
+            self.assertIsInstance(it["lines"], int)
+            self.assertIsInstance(it["quests"], int)
+            self.assertGreater(it["lines"], 0)
+            self.assertGreater(it["quests"], 0)
+            self.assertLessEqual(it["quests"], it["lines"])
+        return data
+
+    def names(self, data):
+        return [it["name"] for it in data["items"]]
+
+    def test_default_all_sorted_and_system_placeholder_filtered(self):
+        data = self.assert_characters(self.get(), total=33, page=1)
+        self.assertEqual(self.names(data), [
+            "阿尔菲诺", "测试员", "雅·修特拉", "其他角色", "ALICE", "高个子的水妖族？",
+            "SAILORPANICVOICEA", "●アルディス",
+        ] + [f"配角{i:02d}" for i in range(1, 13)])
+        by_name = {it["name"]: it for it in data["items"]}
+        self.assertEqual(by_name["阿尔菲诺"], {"name": "阿尔菲诺", "lines": 7, "quests": 4})
+        self.assertEqual(by_name["测试员"], {"name": "测试员", "lines": 5, "quests": 3})
+        self.assertEqual(by_name["雅·修特拉"], {"name": "雅·修特拉", "lines": 5, "quests": 3})
+        self.assertEqual(by_name["其他角色"], {"name": "其他角色", "lines": 3, "quests": 3})
+        self.assertEqual(by_name["ALICE"], {"name": "ALICE", "lines": 2, "quests": 2})
+        self.assertEqual(by_name["高个子的水妖族？"],
+                         {"name": "高个子的水妖族？", "lines": 2, "quests": 2})
+        self.assertEqual(by_name["SAILORPANICVOICEA"],
+                         {"name": "SAILORPANICVOICEA", "lines": 1, "quests": 1})
+        self.assertEqual(by_name["●アルディス"], {"name": "●アルディス", "lines": 1, "quests": 1})
+        self.assertEqual(by_name["配角01"], {"name": "配角01", "lines": 1, "quests": 1})
+        # 第 2 页；第 3 页超末页。
+        p2 = self.assert_characters(self.get(page=2), total=33, page=2)
+        self.assertEqual(self.names(p2), [f"配角{i:02d}" for i in range(13, 26)])
+        p3 = self.assert_characters(self.get(page=3), total=33, page=3)
+        self.assertEqual(p3["items"], [])
+        # 同名折叠匹配（无 q/speaker 参数）；空/纯空白/缺省 name 等价于全部。
+        self.assertEqual(self.assert_characters(self.get(name=""), total=33)["items"], data["items"])
+        self.assertEqual(self.assert_characters(self.get(name="   "), total=33)["items"],
+                         data["items"])
+        # 系统/占位/旁白/空/纯符号/占位 ID/非 3/8/文本占位均不出现在任何页。
+        all_names = self.names(data) + self.names(p2)
+        for excluded in [
+            "方形通用系统", "训练系统", "SYSTEM", "SYSTEM_000", "SYSTEM_NONE_VOICE",
+            "SONGALAMHIGO_NONE_VOICE", "ANNOUNCE", "MYSTERYVOICE", "旁白",
+            "LYSENARRATION", "ARUHNSENNA_000_001", "？？？", "系统", "占位角色",
+            "可疑占位", "记录员", "任务员", "选项员",
+        ]:
+            self.assertNotIn(excluded, all_names)
+        for kept in ["阿尔菲诺", "雅·修特拉", "高个子的水妖族？", "●アルディス",
+                     "SAILORPANICVOICEA"]:
+            self.assertIn(kept, all_names)
+
+    def test_name_substring_folding_and_literal_matching(self):
+        data = self.assert_characters(self.get(name="阿尔菲诺"), total=1)
+        self.assertEqual(data["items"][0], {"name": "阿尔菲诺", "lines": 7, "quests": 4})
+        # 子串/大小写/空白折叠；中文子串。
+        self.assertEqual(self.assert_characters(self.get(name="阿尔"), total=1)["items"][0]["name"],
+                         "阿尔菲诺")
+        self.assertEqual(self.assert_characters(self.get(name="修特"), total=1)["items"][0],
+                         {"name": "雅·修特拉", "lines": 5, "quests": 3})
+        self.assertEqual(self.assert_characters(self.get(name="alice"), total=1)["items"][0],
+                         {"name": "ALICE", "lines": 2, "quests": 2})
+        self.assertEqual(self.assert_characters(self.get(name="  ALICE  "), total=1)["items"][0]["name"],
+                         "ALICE")
+        self.assertEqual(self.assert_characters(self.get(name="高个子"), total=1)["items"][0],
+                         {"name": "高个子的水妖族？", "lines": 2, "quests": 2})
+        self.assertEqual(self.assert_characters(self.get(name="●"), total=1)["items"][0]["name"],
+                         "●アルディス")
+        data = self.assert_characters(self.get(name="配"), total=25)
+        self.assertEqual(self.names(data), [f"配角{i:02d}" for i in range(1, 21)])
+        p2 = self.assert_characters(self.get(name="配", page=2), total=25, page=2)
+        self.assertEqual(self.names(p2), [f"配角{i:02d}" for i in range(21, 26)])
+        # name 只匹配名字，不匹配正文；%/_ 按字面处理，不是通配符。
+        self.assertEqual(self.assert_characters(self.get(name="甲A1"), total=0)["items"], [])
+        self.assertEqual(self.assert_characters(self.get(name="水系"), total=0)["items"], [])
+        self.assertEqual(self.assert_characters(self.get(name="%"), total=0)["items"], [])
+        self.assertEqual(self.assert_characters(self.get(name="_"), total=0)["items"], [])
+        # 系统/占位名字即使被 name 匹配也已被过滤；非 kind3/8 不出现在档案。
+        for name in ["系统", "SYSTEM", "旁白", "ARUHNSENNA", "记录员", "任务员", "选项员",
+                     "占位", "可疑"]:
+            with self.subTest(name=name):
+                self.assertEqual(self.assert_characters(self.get(name=name), total=0)["items"], [])
+        # Flask 标准 URL 解码中文。
+        resp = self.client.get("/api/story/characters?name=%E9%98%BF%E5%B0%94")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["items"][0]["name"], "阿尔菲诺")
+        # 未知查询参数忽略。
+        self.assertEqual(self.assert_characters(self.get(foo="bar"), total=33)["total"], 33)
+
+    def test_chapter_filter_and_combination(self):
+        # 章节可单独使用，不需要 q/speaker；默认/空 chapter 一样。
+        c1 = self.assert_characters(self.get(chapter=1), total=33)
+        self.assertEqual(self.names(c1)[:6], [
+            "阿尔菲诺", "测试员", "雅·修特拉", "ALICE", "其他角色", "高个子的水妖族？",
+        ])
+        self.assertEqual(c1["items"][0], {"name": "阿尔菲诺", "lines": 5, "quests": 2})
+        self.assertEqual(c1["items"][1], {"name": "测试员", "lines": 4, "quests": 2})
+        self.assertEqual(c1["items"][2], {"name": "雅·修特拉", "lines": 3, "quests": 2})
+        self.assertEqual(c1["items"][3], {"name": "ALICE", "lines": 2, "quests": 2})
+        self.assertEqual(c1["items"][4], {"name": "其他角色", "lines": 2, "quests": 2})
+        self.assertEqual(c1["items"][5], {"name": "高个子的水妖族？", "lines": 2, "quests": 2})
+        self.assertEqual(self.assert_characters(self.get(chapter="1"), total=33)["total"], 33)
+        self.assertEqual(self.assert_characters(self.get(chapter=""), total=33)["total"], 33)
+        c1p2 = self.assert_characters(self.get(chapter=1, page=2), total=33, page=2)
+        self.assertEqual(self.names(c1p2), [f"配角{i:02d}" for i in range(13, 26)])
+        # 第二章只统计该章对白/过场；lines/quests 随之收窄，按 lines 降序、再名字。
+        c2 = self.assert_characters(self.get(chapter=2), total=3)
+        self.assertEqual(c2["items"], [
+            {"name": "雅·修特拉", "lines": 2, "quests": 1},
+            {"name": "其他角色", "lines": 1, "quests": 1},
+            {"name": "阿尔菲诺", "lines": 1, "quests": 1},
+        ])
+        c10001 = self.assert_characters(self.get(chapter=10001), total=2)
+        self.assertEqual(c10001["items"], [
+            {"name": "测试员", "lines": 1, "quests": 1},
+            {"name": "阿尔菲诺", "lines": 1, "quests": 1},
+        ])
+        # chapter + name 取交集；章节内无该角色返回 0。
+        self.assertEqual(self.assert_characters(self.get(chapter=1, name="阿尔"), total=1)["items"],
+                         [{"name": "阿尔菲诺", "lines": 5, "quests": 2}])
+        self.assertEqual(self.assert_characters(self.get(chapter=1, name="alice"), total=1)["items"],
+                         [{"name": "ALICE", "lines": 2, "quests": 2}])
+        self.assertEqual(self.assert_characters(self.get(chapter=2, name="阿尔"), total=1)["items"],
+                         [{"name": "阿尔菲诺", "lines": 1, "quests": 1}])
+        self.assertEqual(self.assert_characters(self.get(chapter=2, name="配"), total=0)["items"], [])
+        self.assertEqual(self.assert_characters(self.get(chapter=10001, name="测试"), total=1)["items"],
+                         [{"name": "测试员", "lines": 1, "quests": 1}])
+        # 章节内依然过滤系统/占位说话人。
+        self.assertEqual(self.assert_characters(self.get(chapter=1, name="系统"), total=0)["items"], [])
+
+    def test_pagination_validation_errors_headers_and_methods(self):
+        # 超末页与最大页：200、items=[]、total 不变、page 回显。
+        beyond = self.assert_characters(self.get(page=999), total=33, page=999)
+        self.assertEqual(beyond["items"], [])
+        self.assertEqual(self.assert_characters(self.get(page=1000000000), total=33,
+                                                page=1000000000)["items"], [])
+        cases = [
+            ({"page": 0}, "bad_page", 400),
+            ({"page": -1}, "bad_page", 400),
+            ({"page": "abc"}, "bad_page", 400),
+            ({"page": "1.5"}, "bad_page", 400),
+            ({"page": "+1"}, "bad_page", 400),
+            ({"page": "1000000001"}, "bad_page", 400),
+            ({"page": "9" * 5000}, "bad_page", 400),
+            ({"chapter": "abc"}, "bad_chapter", 400),
+            ({"chapter": "0"}, "bad_chapter", 400),
+            ({"chapter": "-1"}, "bad_chapter", 400),
+            ({"chapter": "999"}, "bad_chapter", 400),
+            ({"chapter": "10012"}, "bad_chapter", 400),
+            ({"chapter": "9" * 5000}, "bad_chapter", 400),
+            ({"name": "名" * 101}, "name_too_long", 400),
+            ({"name": " " * 101}, "name_too_long", 400),
+        ]
+        for params, code, status in cases:
+            with self.subTest(params=params):
+                resp = self.get(**params)
+                self.assertEqual(resp.status_code, status)
+                payload = resp.get_json()
+                self.assertEqual(payload["code"], code)
+                self.assertIsInstance(payload["message"], str)
+                self.assertTrue(payload["message"])
+                self.assertEqual(resp.headers["Content-Type"], "application/json")
+        # name 100 字符边界有效；query 参数不改变总数字段类型。
+        self.assertEqual(self.assert_characters(self.get(name="名" * 100), total=0)["items"], [])
+        # 响应头：CORS 默认 *、nosniff、no-store。
+        r = self.get(name="阿尔")
+        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+        # 方法/路径错误 JSON 契约。
+        resp = self.client.put("/api/story/characters")
+        self.assertEqual(resp.status_code, 405)
+        self.assertEqual(resp.get_json()["code"], "method_not_allowed")
+        self.assertEqual(self.client.get("/api/story/unknown").get_json()["code"], "not_found")
+
+    def test_progress_mode_filters_aggregation_before_pagination(self):
+        rel = "rel-chars"
+
+        def post(quest_ids, **params):
+            return self.client.post(
+                "/api/story/characters",
+                query_string=params,
+                data=json.dumps({"release": rel, "questIds": quest_ids},
+                                ensure_ascii=False).encode("utf-8"),
+                content_type="application/json",
+            )
+
+        base = self.assert_characters(self.get(), total=33)
+        base_by_name = {it["name"]: it for it in base["items"]}
+        self.assertEqual(base_by_name["阿尔菲诺"], {"name": "阿尔菲诺", "lines": 7, "quests": 4})
+        # 空数组：200 空包络，绝不回退全库（page 回显，release/version 仍在）。
+        empty = self.assert_characters(post([]), total=0, page=1)
+        self.assertEqual(empty["items"], [])
+        empty2 = self.assert_characters(post([], page=2), total=0, page=2)
+        self.assertEqual(empty2["items"], [])
+        self.assertEqual(self.assert_characters(self.get(), total=33)["total"], 33)
+        # 只完成 q101：聚合在 GROUP BY 前过滤——lines/quests 收窄，分页仍基于过滤后结果。
+        d101 = self.assert_characters(post([101]), total=33)
+        p1 = {it["name"]: it for it in d101["items"]}
+        self.assertEqual(p1["阿尔菲诺"], {"name": "阿尔菲诺", "lines": 4, "quests": 1})
+        self.assertEqual(p1["测试员"], {"name": "测试员", "lines": 3, "quests": 1})
+        self.assertEqual(p1["雅·修特拉"], {"name": "雅·修特拉", "lines": 2, "quests": 1})
+        self.assertEqual(p1["其他角色"], {"name": "其他角色", "lines": 1, "quests": 1})
+        self.assertEqual(p1["ALICE"], {"name": "ALICE", "lines": 1, "quests": 1})
+        p2 = self.assert_characters(post([101], page=2), total=33, page=2)
+        all101 = d101["items"] + p2["items"]
+        self.assertEqual(len(all101), 33)
+        base_all = base["items"] + self.assert_characters(self.get(page=2), total=33,
+                                                          page=2)["items"]
+        self.assertEqual({it["name"] for it in all101}, {it["name"] for it in base_all})
+        self.assertIn({"name": "高个子的水妖族？", "lines": 1, "quests": 1}, all101)
+        self.assertEqual(sum(it["lines"] for it in all101), 39)   # q101 的 kind3/8 有效行
+        self.assertTrue(all(it["quests"] == 1 for it in all101))
+        # 只完成 q102：仅 6 个角色；全部 lines=1、quests=1；系统/非3/8 仍不计。
+        d102 = self.assert_characters(post([102]), total=6)
+        self.assertEqual(len(d102["items"]), 6)
+        self.assertTrue(all(it["lines"] == 1 and it["quests"] == 1 for it in d102["items"]))
+        self.assertEqual({it["name"] for it in d102["items"]},
+                         {"阿尔菲诺", "雅·修特拉", "测试员", "其他角色",
+                          "ALICE", "高个子的水妖族？"})
+        # 只完成 q201（第二章）：3 个角色，顺序与统计只针对该任务。
+        d201 = self.assert_characters(post([201]), total=3)
+        self.assertEqual(d201["items"], [
+            {"name": "雅·修特拉", "lines": 2, "quests": 1},
+            {"name": "其他角色", "lines": 1, "quests": 1},
+            {"name": "阿尔菲诺", "lines": 1, "quests": 1},
+        ])
+        self.assertEqual(self.assert_characters(post([201], chapter=2), total=3)["items"],
+                         d201["items"])
+        self.assertEqual(self.assert_characters(post([201], chapter=1), total=0)["items"], [])
+        # q101+q201：阿尔菲诺 5/2、雅·修特拉 4/2、测试员 3/1、其他角色 2/2；分页 20/13。
+        d12 = self.assert_characters(post([201, 101]), total=33)
+        self.assertEqual(self.names(d12)[:7], [
+            "阿尔菲诺", "雅·修特拉", "测试员", "其他角色",
+            "ALICE", "SAILORPANICVOICEA", "●アルディス",
+        ])
+        by12 = {it["name"]: it for it in d12["items"]}
+        self.assertEqual(by12["阿尔菲诺"], {"name": "阿尔菲诺", "lines": 5, "quests": 2})
+        self.assertEqual(by12["雅·修特拉"], {"name": "雅·修特拉", "lines": 4, "quests": 2})
+        self.assertEqual(by12["测试员"], {"name": "测试员", "lines": 3, "quests": 1})
+        self.assertEqual(by12["其他角色"], {"name": "其他角色", "lines": 2, "quests": 2})
+        p12 = self.assert_characters(post([201, 101], page=2), total=33, page=2)
+        self.assertEqual(len(d12["items"]), 20)
+        self.assertEqual(len(p12["items"]), 13)
+        self.assertEqual(len({it["name"] for it in d12["items"] + p12["items"]}), 33)
+        # questIds 顺序无关、重复去重；全部任务结果与普通 GET 相同。
+        dup = self.assert_characters(post([101, 102, 201, 101, 301]), total=33)
+        self.assertEqual(dup["items"], base["items"])
+        allp2 = self.assert_characters(post([301, 201, 102, 101], page=2), total=33, page=2)
+        self.assertEqual(allp2["items"], self.assert_characters(self.get(page=2), total=33,
+                                                                page=2)["items"])
+        # name/chapter 与完成集合交集；聚合/过滤后再分页。
+        self.assertEqual(self.assert_characters(post([101], name="阿尔"), total=1)["items"],
+                         [{"name": "阿尔菲诺", "lines": 4, "quests": 1}])
+        self.assertEqual(self.assert_characters(
+            post([101, 201], name="阿尔", chapter=1), total=1)["items"],
+            [{"name": "阿尔菲诺", "lines": 4, "quests": 1}])
+        self.assertEqual(self.assert_characters(
+            post([101], name="阿尔", chapter=2), total=0)["items"], [])
+        self.assertEqual(self.assert_characters(
+            post([101, 201], name="雅"), total=1)["items"],
+            [{"name": "雅·修特拉", "lines": 4, "quests": 2}])
+        self.assertEqual(self.assert_characters(post([101], name="ALICE"), total=1)["items"],
+                         [{"name": "ALICE", "lines": 1, "quests": 1}])
+        self.assertEqual(self.assert_characters(post([101], name="系统"), total=0)["items"], [])
+        # 名字子串 + 完成集合：25 个配角只完成 q101 → 25 人，分页 20/5，均 1/1。
+        pextra = self.assert_characters(post([101], name="配"), total=25)
+        self.assertEqual(len(pextra["items"]), 20)
+        self.assertTrue(all(it["lines"] == 1 and it["quests"] == 1 for it in pextra["items"]))
+        pextra2 = self.assert_characters(post([101], name="配", page=2), total=25, page=2)
+        self.assertEqual(self.names(pextra2), [f"配角{i:02d}" for i in range(21, 26)])
+        self.assertEqual(self.assert_characters(post([102], name="配"), total=0)["items"], [])
+        # 同一完成集合/chapter/name 的翻页复用过滤后聚合缓存；不同集合不串数据。
+        repeat = self.assert_characters(post([101]), total=33)
+        self.assertEqual(repeat["items"], d101["items"])
+        repeat2 = self.assert_characters(post([101], page=2), total=33, page=2)
+        self.assertEqual(repeat2["items"], p2["items"])
+        self.assertEqual(self.assert_characters(post([102]), total=6)["items"], d102["items"])
+        # POST 响应头/CORS 与 GET 一致。
+        r = post([101])
+        self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertIn("POST", r.headers.get("Access-Control-Allow-Methods", ""))
+
+    def test_characters_index_missing_503_and_release_switch_reload(self):
+        tmp = Path(tempfile.mkdtemp(prefix="story-characters-bind-"))
+        self.addCleanup(shutil.rmtree, str(tmp), ignore_errors=True)
+        index_dir = tmp / "index"
+        app = ss.create_app(index_dir=index_dir)
+        c = app.test_client()
+        r = c.get("/api/story/characters")
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.get_json()["code"], "index_unavailable")
+        # 用真实合成包构建一次后可用，并含 33 个角色。
+        ss.build_index(self.story, index_dir)
+        r = c.get("/api/story/characters")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["release"], "rel-chars")
+        self.assertEqual(r.get_json()["total"], 33)
+        # 切到另一 release：角色缓存随 IndexState 快照刷新，不在旧 release 上锁存。
+        chapters, quests = characters_fixture_spec()
+        quests = {qid: q for qid, q in quests.items() if qid in (101, 102)}
+        for qid in (101, 102):
+            quests[qid]["beats"] = [b for b in quests[qid]["beats"]
+                                    if b["speaker"] in ("阿尔菲诺", "测试员", "系统")
+                                    or b["kind"] == 5]
+        chapters2 = [{"id": 1, "title": "主线第一章", "quests": [101, 102]}]
+        story2 = write_package(tmp / "story2", "rel-next", "8.0.0",
+                               chapters=chapters2, quests=quests)
+        ss.build_index(story2, index_dir)
+        r = c.get("/api/story/characters")
+        self.assertEqual(r.status_code, 200)
+        payload = r.get_json()
+        self.assertEqual(payload["release"], "rel-next")
+        self.assertEqual(payload["version"], "8.0.0")
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual([it["name"] for it in payload["items"]], ["阿尔菲诺", "测试员"])
+        self.assertTrue(all(it["name"] not in ("方形通用系统", "系统") for it in payload["items"]))
 
 
 class ApiIndexBindingTests(unittest.TestCase):

@@ -4,6 +4,7 @@ import {
   nextTick,
   onActivated,
   onBeforeUnmount,
+  onDeactivated,
   onMounted,
   reactive,
   ref,
@@ -18,6 +19,8 @@ import {
   type StoryCatalogChapter,
   type StoryCatalogQuest,
 } from './storyBridge'
+import CharacterBrowser from './CharacterBrowser.vue'
+import { useProgress } from './progress'
 
 /* ==========================================================================
  * Contract
@@ -28,6 +31,11 @@ import {
  *      q or speaker required; page is 1-based, 20 items per page.
  *      Response: { release, version, total, page, items:[{questId, questName,
  *                  chapterId, chapterTitle, beat, kind, speaker, text}] }
+ *  - Character API: GET /api/story/characters?name=&page=&chapter=
+ *      name / chapter optional; page is 1-based, 20 items per page.
+ *      Response: { release, version, total, page, items:[{name, lines, quests}] }
+ *      Used by CharacterBrowser.vue; selecting a character sets the exact
+ *      speaker filter (preserving q/chapter) through applyUserSearch().
  *  - URL state lives in the hash query: #/?q=...&speaker=...&chapter=...&page=2
  *    (route.query is the single source of truth when route is the Explore page).
  *  - "ffxiv.read.v1" in localStorage is read-only here; reader owns writes.
@@ -127,9 +135,21 @@ const DIR_PAGE_STEP = 24
 const QUEST_PREVIEW = 12
 const SEARCH_ENDPOINT =
   (import.meta.env.VITE_STORY_API as string | undefined)?.trim() || '/api/story/search'
+const CHARACTERS_ENDPOINT = (() => {
+  const [pathPart, queryPart] = SEARCH_ENDPOINT.split('?')
+  const base = pathPart.replace(/\/+$/, '')
+  const derived = base.endsWith('/search')
+    ? `${base.slice(0, -'/search'.length)}/characters`
+    : `${base}/characters`
+  return queryPart ? `${derived}?${queryPart}` : derived
+})()
 
 const route = useRoute()
 const router = useRouter()
+const progress = useProgress()
+const completedOnly = progress.enabled
+const completedIds = progress.ids
+const progressRelease = progress.release
 
 /* ==========================================================================
  * Small, safe helpers
@@ -294,6 +314,25 @@ function speakerLabel(item: SearchItem): string {
   return ''
 }
 
+function foldSpeaker(value: string): string {
+  return String(value || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+}
+
+/**
+ * 只有对白/过场台词里的非空、非旁白说话人才能追踪为角色筛选条件；
+ * 与角色档案接口的统计范围（kind 3/8）保持一致，不把系统标签/旁白当角色。
+ */
+function trackableSpeaker(item: SearchItem): string {
+  const speaker = item.speaker.trim()
+  if (!speaker) return ''
+  if (item.kind !== 3 && item.kind !== 8) return ''
+  if (speaker === '旁白') return ''
+  return speaker
+}
+
 /* ==========================================================================
  * Catalog (shared with Home via storyBridge; local, offline static package)
  * ========================================================================== */
@@ -307,9 +346,71 @@ const catalogUnavailable = computed(() => storyStore.status === 'unavailable')
 const catalogQuestTotal = computed(() =>
   catalogChapters.value.reduce((sum, chapter) => sum + chapter.quests.length, 0),
 )
-const mainChapters = computed(() => catalogChapters.value.filter((chapter) => chapter.id < 10000))
+const completedIdsKey = computed(() => completedIds.value.join(','))
+const manifestRelease = computed(() => safeRelease(storyStore.manifest?.release) || '')
+const boundProgressRelease = computed(() => safeRelease(progressRelease.value) || '')
+const progressScopeReady = computed(
+  () =>
+    storyStore.status === 'ready' &&
+    Boolean(manifestRelease.value) &&
+    boundProgressRelease.value === manifestRelease.value,
+)
+const progressScopeSignature = computed(() => {
+  if (!completedOnly.value) return 'off'
+  if (!progressScopeReady.value) {
+    return `blocked:${storyStore.status}:${boundProgressRelease.value}:${manifestRelease.value}`
+  }
+  return `ready:${manifestRelease.value}:${completedIdsKey.value}`
+})
+const canMarkQuests = computed(() => progressScopeReady.value)
+const progressMetaText = computed(() => {
+  if (!completedOnly.value) return ''
+  if (storyStore.status === 'unavailable') return '剧情目录不可用'
+  if (!progressScopeReady.value) return '等待剧情目录载入…'
+  return `已完成 ${completedIds.value.length} 个任务`
+})
+
+/** 限制模式只暴露有已完成任务的章节，并只保留已完成任务本身。 */
+const scopedChapters = computed<StoryCatalogChapter[]>(() => {
+  if (!completedOnly.value) return catalogChapters.value
+  if (!progressScopeReady.value) return []
+  const scoped: StoryCatalogChapter[] = []
+  for (const chapter of catalogChapters.value) {
+    const quests = chapter.quests.filter((quest) => progress.allows(quest.id))
+    if (quests.length) scoped.push({ ...chapter, quests })
+  }
+  return scoped
+})
+const scopedChapterIds = computed(() => new Set(scopedChapters.value.map((chapter) => chapter.id)))
+const scopedQuestTotal = computed(() =>
+  scopedChapters.value.reduce((sum, chapter) => sum + chapter.quests.length, 0),
+)
+const mainChapters = computed(() => scopedChapters.value.filter((chapter) => chapter.id < 10000))
 const categoryChapters = computed(() =>
-  catalogChapters.value.filter((chapter) => chapter.id >= 10000),
+  scopedChapters.value.filter((chapter) => chapter.id >= 10000),
+)
+
+function chapterAllowed(chapterId: number): boolean {
+  return !completedOnly.value || scopedChapterIds.value.has(chapterId)
+}
+
+function safeChapterLabel(chapterId: number, chapterTitle: string): string {
+  if (!chapterAllowed(chapterId)) return `章节 #${chapterId}`
+  return formatChapterLabel(chapterId, chapterTitle)
+}
+
+function maybeBindCatalogRelease(): void {
+  if (storyStore.status !== 'ready') return
+  const release = safeRelease(storyStore.manifest?.release)
+  if (release) progress.bindRelease(release)
+}
+
+watch(
+  () => [storyStore.status, storyStore.manifest?.release] as const,
+  () => {
+    maybeBindCatalogRelease()
+  },
+  { flush: 'sync' },
 )
 const chapterById = computed(() => {
   const map = new Map<number, StoryCatalogChapter>()
@@ -342,7 +443,7 @@ const formHint = ref('')
 const chapterOptionExists = computed(() => {
   const value = chapterInput.value.trim()
   if (!value) return true
-  return catalogChapters.value.some((chapter) => String(chapter.id) === value)
+  return scopedChapters.value.some((chapter) => String(chapter.id) === value)
 })
 
 const active = ref<SearchQueryState>({ q: '', speaker: '', chapter: null, page: 1 })
@@ -351,12 +452,14 @@ const total = ref(0)
 const resultRelease = ref('')
 const resultVersion = ref('')
 const loading = ref(false)
-const error = ref<{ title: string; detail: string } | null>(null)
+const error = ref<{ title: string; detail: string; kind?: 'normal' | 'progress' } | null>(null)
 const dataVersion = computed(() => storyStore.manifest?.version || resultVersion.value || '')
 
 const heroRef = ref<HTMLElement | null>(null)
 const resultsRef = ref<HTMLElement | null>(null)
 const qInputEl = ref<HTMLInputElement | null>(null)
+const characterBrowserOpen = ref(false)
+const characterEntryRef = ref<HTMLButtonElement | null>(null)
 
 const hasActiveQuery = computed(() => active.value.q !== '' || active.value.speaker !== '')
 const hasFormInput = computed(
@@ -404,12 +507,32 @@ const activeCriteriaText = computed(() => {
   if (active.value.chapter !== null) {
     const chapter = chapterById.value.get(active.value.chapter)
     parts.push(
-      chapter
+      chapter && chapterAllowed(active.value.chapter)
         ? `章节“${formatChapterLabel(chapter.id, chapter.title)}”`
         : `章节 #${active.value.chapter}`,
     )
   }
   return parts.join('、')
+})
+/**
+ * 角色档案的章节范围跟随搜索表单当前选中的章节（包括尚未提交检索时），
+ * 没有选择章节时回退到当前生效条件；选择角色时也用同一范围，保证统计与结果一致。
+ */
+const characterScopeChapter = computed<number | null>(() => {
+  const raw = chapterInput.value.trim()
+  if (raw) {
+    const parsed = parsePositiveIntString(raw)
+    if (parsed !== null) return parsed
+  }
+  return active.value.chapter
+})
+const characterScopeLabel = computed(() => {
+  const chapterId = characterScopeChapter.value
+  if (chapterId === null) return ''
+  const chapter = chapterById.value.get(chapterId)
+  return chapter && chapterAllowed(chapterId)
+    ? formatChapterLabel(chapter.id, chapter.title)
+    : `章节 #${chapterId}`
 })
 const emptyDescription = computed(() => {
   const criteria = activeCriteriaText.value
@@ -423,6 +546,9 @@ const canNarrowClear = computed(
 )
 const resultAnnouncement = computed(() => {
   if (!hasActiveQuery.value) return ''
+  if (completedOnly.value && !progressScopeReady.value) {
+    return storyStore.status === 'unavailable' ? '已完成范围暂时不可用' : '正在载入剧情目录'
+  }
   if (loading.value) return '正在检索剧情…'
   if (error.value) return `检索失败：${error.value.title}`
   if (outOfRange.value) {
@@ -430,6 +556,93 @@ const resultAnnouncement = computed(() => {
   }
   if (total.value === 0) return '没有找到匹配的台词'
   return `共 ${total.value} 条结果，第 ${active.value.page} 页，共 ${lastPage.value} 页`
+})
+
+const resultsProgressGuidance = computed(() => {
+  if (!progressScopeReady.value) {
+    if (storyStore.status === 'unavailable') {
+      return {
+        title: '已完成范围暂时不可用',
+        desc: '剧情目录未能载入，无法确定已完成范围；请重新载入目录，或退出只看已完成后继续使用普通检索。',
+        showReload: true,
+        showExit: true,
+      }
+    }
+    if (storyStore.status === 'idle' || storyStore.status === 'loading') {
+      return {
+        title: '正在载入剧情目录…',
+        desc: '只看已完成模式需要先成功载入剧情目录；载入后会自动用当前条件检索已完成范围。',
+        showReload: false,
+        showExit: true,
+      }
+    }
+    return {
+      title: '只看已完成模式尚未就绪',
+      desc: '需要先成功载入剧情目录；请稍候，或退出只看已完成后继续使用普通检索。',
+      showReload: true,
+      showExit: true,
+    }
+  }
+  if (completedIds.value.length === 0) {
+    return {
+      title: '已完成范围内还没有可检索的剧情',
+      desc: '当前还没有标记任何已完成任务。先退出只看已完成，在检索结果或剧情目录中把看过的任务标记为“已完成”，再回来检索。',
+      showReload: false,
+      showExit: true,
+    }
+  }
+  return {
+    title: '已完成范围内没有匹配的剧情',
+    desc: `只在已完成的 ${completedIds.value.length} 个任务中检索，没有找到与当前条件匹配的台词。可以调整关键词、角色或章节，或退出只看已完成查看全部剧情。`,
+    showReload: false,
+    showExit: true,
+  }
+})
+
+const directoryProgressGuidance = computed(() => {
+  if (!progressScopeReady.value) {
+    if (storyStore.status === 'unavailable') {
+      return {
+        title: '已完成范围暂时不可用',
+        desc: '剧情目录未能载入，无法确定已完成范围；请重新载入目录，或退出只看已完成后继续使用普通检索。',
+        showReload: true,
+        showExit: true,
+        showClearFilter: false,
+      }
+    }
+    return {
+      title: '只看已完成模式等待目录载入',
+      desc: '成功载入剧情目录后才能显示已完成的剧情范围；请稍候，或退出只看已完成后继续使用普通检索。',
+      showReload: storyStore.status !== 'loading' && storyStore.status !== 'idle',
+      showExit: true,
+      showClearFilter: false,
+    }
+  }
+  if (completedIds.value.length === 0) {
+    return {
+      title: '已完成范围内还没有可浏览的剧情',
+      desc: '还没有标记任何已完成任务。先退出只看已完成，在检索结果或剧情目录中把看过的任务标记为“已完成”，再开启此模式。',
+      showReload: false,
+      showExit: true,
+      showClearFilter: false,
+    }
+  }
+  if (dirTerms.value.length) {
+    return {
+      title: '已完成目录里没有匹配项',
+      desc: `在已完成范围内没有找到与“${dirFilter.value.trim()}”匹配的任务名或章节名。可以换个词，或退出只看已完成查看全部剧情。`,
+      showReload: false,
+      showExit: true,
+      showClearFilter: true,
+    }
+  }
+  return {
+    title: '已完成范围内没有可浏览的剧情',
+    desc: '本机完成记录与当前剧情目录不一致，或已完成任务不在目录中；可以重新载入目录，或退出只看已完成。',
+    showReload: true,
+    showExit: true,
+    showClearFilter: false,
+  }
 })
 
 /* ==========================================================================
@@ -499,16 +712,19 @@ function syncFromRoute(): void {
 
 class SearchRequestError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  code: string
+  constructor(status: number, message: string, code = '') {
     super(message)
     this.name = 'SearchRequestError'
     this.status = status
+    this.code = code
   }
 }
 
 let searchSeq = 0
 let searchAbort: AbortController | null = null
 let userActionToken = 0
+let staleAutoReloaded = false
 
 function cancelSearch(): void {
   searchSeq += 1
@@ -565,6 +781,53 @@ function validateResponse(raw: unknown): SearchResponse | null {
   }
 }
 
+interface SearchRequestSpec {
+  url: string
+  init: RequestInit
+}
+
+/**
+ * 普通模式保持原 GET；限制模式保留同一 URL 查询参数，改为 POST JSON
+ * `{release, questIds}`（空数组也发送 POST，严禁回退 GET 全库）。
+ */
+function buildSearchRequest(query: SearchQueryState): SearchRequestSpec {
+  const url = buildSearchUrl(query)
+  if (completedOnly.value) {
+    return {
+      url,
+      init: {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+        body: JSON.stringify({
+          release: boundProgressRelease.value,
+          questIds: [...completedIds.value].sort((a, b) => a - b),
+        }),
+      },
+    }
+  }
+  return {
+    url,
+    init: {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    },
+  }
+}
+
+function clearSearchState(): void {
+  items.value = []
+  total.value = 0
+  resultRelease.value = ''
+  resultVersion.value = ''
+  loading.value = false
+  error.value = null
+}
+
 interface RunSearchOptions {
   scroll?: boolean
   scrollAfterLoad?: boolean
@@ -575,6 +838,19 @@ async function runSearch(
   options: RunSearchOptions = {},
 ): Promise<void> {
   if (!query.q && !query.speaker) return
+  // 限制模式在目录未载入 / release 未绑定时绝不请求（尤其绝不回退 GET 全库）。
+  if (completedOnly.value && !progressScopeReady.value) {
+    searchSeq += 1
+    if (searchAbort) {
+      searchAbort.abort()
+      searchAbort = null
+    }
+    clearSearchState()
+    if (options.scroll) {
+      void nextTick(() => scrollToElement(resultsRef.value))
+    }
+    return
+  }
   const seq = ++searchSeq
   if (searchAbort) searchAbort.abort()
   const controller = new AbortController()
@@ -585,47 +861,46 @@ async function runSearch(
     controller.abort()
   }, REQUEST_TIMEOUT_MS)
 
+  clearSearchState()
   loading.value = true
-  error.value = null
-  items.value = []
-  total.value = 0
-  resultRelease.value = ''
-  resultVersion.value = ''
 
   if (options.scroll) {
     void nextTick(() => scrollToElement(resultsRef.value))
   }
 
   try {
-    const response = await fetch(buildSearchUrl(query), {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      cache: 'no-store',
+    const requestSpec = buildSearchRequest(query)
+    const response = await fetch(requestSpec.url, {
+      ...requestSpec.init,
       signal: controller.signal,
     })
     if (seq !== searchSeq) return
     if (!response.ok) {
       let serverMessage = ''
+      let serverCode = ''
       try {
         const payload: unknown = await response.json()
-        if (isRecord(payload) && typeof payload.message === 'string') {
-          serverMessage = payload.message.slice(0, 160)
+        if (isRecord(payload)) {
+          if (typeof payload.message === 'string') serverMessage = payload.message.slice(0, 160)
+          if (typeof payload.code === 'string') serverCode = payload.code
         }
       } catch {
         /* non-JSON error body: fall through with empty message */
       }
-      throw new SearchRequestError(response.status, serverMessage)
+      throw new SearchRequestError(response.status, serverMessage, serverCode)
     }
     let payload: unknown
     try {
       payload = await response.json()
     } catch {
-      throw new SearchRequestError(0, 'invalid json')
+      throw new SearchRequestError(0, 'invalid json', 'invalid_payload')
     }
     if (seq !== searchSeq) return
     const parsed = validateResponse(payload)
-    if (!parsed) throw new SearchRequestError(0, 'invalid payload')
+    if (!parsed) throw new SearchRequestError(0, 'invalid payload', 'invalid_payload')
 
+    staleAutoReloaded = false
+    error.value = null
     items.value = parsed.items
     total.value = parsed.total
     resultRelease.value = parsed.release
@@ -638,7 +913,7 @@ async function runSearch(
     if (seq !== searchSeq) return
     if (timedOut) {
       loading.value = false
-      error.value = { title: '检索超时', detail: '检索服务响应较慢，请稍后重试。' }
+      error.value = { title: '检索超时', detail: '检索服务响应较慢，请稍后重试。', kind: 'normal' }
       return
     }
     if (controller.signal.aborted) return
@@ -647,24 +922,64 @@ async function runSearch(
       // The API returns {"message": "...", "code": "..."} for 400/503 and other
       // errors, so surface that player-facing Chinese message when present.
       const serverMessage = caught.message
+      if (completedOnly.value && caught.status === 409 && caught.code === 'stale_release') {
+        if (!staleAutoReloaded) {
+          staleAutoReloaded = true
+          clearSearchState()
+          // 仅重载剧情目录一次；目录 loading→ready 后由 progressScopeSignature
+          // watcher 用新 release / ids 自动重发当前 query 的 POST（绝不 GET）。
+          void ensureStoryCatalog({ force: true }).catch(() => undefined)
+          return
+        }
+        error.value = {
+          title: '已完成范围已过期',
+          detail:
+            serverMessage ||
+            '剧情目录已更新，但重新载入后仍未同步；请重新载入目录后再试，或退出只看已完成。',
+          kind: 'progress',
+        }
+        return
+      }
+      if (
+        completedOnly.value &&
+        ['bad_quest_ids', 'bad_release', 'bad_body', 'unsupported_media_type', 'payload_too_large'].includes(
+          caught.code,
+        )
+      ) {
+        error.value = {
+          title: '已完成范围无效',
+          detail:
+            serverMessage ||
+            '本机完成记录与当前剧情目录不一致；请重新载入目录，或退出只看已完成模式。',
+          kind: 'progress',
+        }
+        return
+      }
       if (caught.status === 400) {
         error.value = {
           title: '检索条件有误',
           detail: serverMessage || '请调整关键词或筛选条件后再试。',
+          kind: 'normal',
         }
       } else if (caught.status === 503) {
         error.value = {
           title: '检索服务暂时不可用',
           detail: serverMessage || '请稍后重试；如果持续失败，可以稍后再回来看看。',
+          kind: 'normal',
         }
       } else {
         error.value = {
           title: '检索服务暂时不可用',
           detail: '请稍后重试；如果持续失败，可以稍后再回来看看。',
+          kind: 'normal',
         }
       }
     } else {
-      error.value = { title: '检索失败', detail: '网络连接似乎不稳定，请稍后重试。' }
+      error.value = {
+        title: '检索失败',
+        detail: '网络连接似乎不稳定，请稍后重试。',
+        kind: 'normal',
+      }
     }
   } finally {
     clearTimeout(timer)
@@ -675,6 +990,73 @@ async function runSearch(
 /* ==========================================================================
  * User actions
  * ========================================================================== */
+
+const markAnnouncement = ref('')
+
+function toggleCompletedOnly(): void {
+  progress.setEnabled(!completedOnly.value)
+}
+
+function exitCompletedOnly(): void {
+  progress.setEnabled(false)
+}
+
+function reloadProgressCatalog(): void {
+  if (catalogLoading.value) return
+  error.value = null
+  clearSearchState()
+  void ensureStoryCatalog({ force: true }).catch(() => undefined)
+}
+
+function questCompleted(id: number): boolean {
+  return progress.completed(id)
+}
+
+function markLabel(id: number, name: string): string {
+  const label = String(name || '').trim() || `#${id}`
+  return questCompleted(id) ? `撤销完成：${label}` : `标记完成：${label}`
+}
+
+function markTitle(id: number, name: string): string {
+  if (!canMarkQuests.value) return '需先载入剧情目录后才能标记完成'
+  const label = String(name || '').trim() || `#${id}`
+  return questCompleted(id) ? `点击撤销完成标记：${label}` : `标记为已完成：${label}`
+}
+
+function toggleQuestCompleted(id: number, name: string): void {
+  if (!canMarkQuests.value) return
+  const label = String(name || '').trim() || `#${id}`
+  const nextCompleted = !progress.completed(id)
+  progress.toggleQuest(id)
+  markAnnouncement.value = nextCompleted ? `已标记完成：${label}` : `已撤销完成：${label}`
+}
+
+function handleProgressScopeChange(): void {
+  userActionToken += 1
+  cancelSearch()
+  clearSearchState()
+  markAnnouncement.value = ''
+  if (hasActiveQuery.value) {
+    void runSearch({ ...active.value })
+  }
+}
+
+let lastProgressSignature = progressScopeSignature.value
+
+function applyProgressScopeIfChanged(): void {
+  const signature = progressScopeSignature.value
+  if (signature === lastProgressSignature) return
+  lastProgressSignature = signature
+  handleProgressScopeChange()
+}
+
+watch(progressScopeSignature, () => {
+  applyProgressScopeIfChanged()
+})
+
+watch(completedOnly, () => {
+  staleAutoReloaded = false
+})
 
 function applyUserSearch(
   next: SearchQueryState,
@@ -705,6 +1087,53 @@ function submitSearch(): void {
   const chapterValue = chapterInput.value.trim()
   const chapter = chapterValue ? parsePositiveIntString(chapterValue) : null
   applyUserSearch({ q, speaker, chapter, page: 1 }, { scroll: true })
+}
+
+function openCharacterBrowser(): void {
+  characterBrowserOpen.value = true
+}
+
+function closeCharacterBrowser(): void {
+  characterBrowserOpen.value = false
+  void nextTick(() => characterEntryRef.value?.focus({ preventScroll: true }))
+}
+
+function filterByCharacter(rawName: string): void {
+  const speaker = clampText(String(rawName || '').trim(), MAX_SPEAKER_LEN)
+  if (!speaker) return
+  characterBrowserOpen.value = false
+  // 已有检索结果时保留其 q；没有生效检索时把表单里已输入的 q 一并带上。
+  const nextQ = hasActiveQuery.value
+    ? active.value.q
+    : clampText(qInput.value.trim(), MAX_Q_LEN)
+  const nextChapter = characterScopeChapter.value
+  const alreadyActive =
+    Boolean(active.value.speaker) &&
+    foldSpeaker(active.value.speaker) === foldSpeaker(speaker) &&
+    active.value.q === nextQ &&
+    active.value.chapter === nextChapter
+  if (!alreadyActive) {
+    applyUserSearch(
+      { q: nextQ, speaker, chapter: nextChapter, page: 1 },
+      { scroll: true },
+    )
+  } else if (hasActiveQuery.value) {
+    void nextTick(() => scrollToElement(resultsRef.value))
+  }
+  void nextTick(() => characterEntryRef.value?.focus({ preventScroll: true }))
+}
+
+function isActiveSpeaker(speaker: string): boolean {
+  return Boolean(active.value.speaker) && foldSpeaker(active.value.speaker) === foldSpeaker(speaker)
+}
+
+function trackSpeaker(item: SearchItem): void {
+  const speaker = trackableSpeaker(item)
+  if (!speaker || isActiveSpeaker(speaker)) return
+  applyUserSearch(
+    { q: active.value.q, speaker, chapter: active.value.chapter, page: 1 },
+    { scroll: true },
+  )
 }
 
 function onChapterChange(event: Event): void {
@@ -830,6 +1259,10 @@ function refreshReadRecord(): void {
 const continueCard = computed<ContinueCard | null>(() => {
   const raw = readRaw.value
   if (!raw) return null
+  if (completedOnly.value) {
+    if (!progressScopeReady.value) return null
+    if (!progress.allows(raw.questId)) return null
+  }
   const status = storyStore.status
   if (status === 'unavailable') return null
   if (status === 'idle' || status === 'loading') {
@@ -893,7 +1326,7 @@ const dirTerms = computed(() =>
 )
 
 const dirIndex = computed<DirIndexChapter[]>(() =>
-  catalogChapters.value.map((chapter) => ({
+  scopedChapters.value.map((chapter) => ({
     chapter,
     titleFold: chapter.title.trim().toLowerCase(),
     quests: chapter.quests.map((quest) => ({
@@ -937,7 +1370,9 @@ const dirEntries = computed<DirEntry[]>(() => {
 const visibleDirEntries = computed(() => dirEntries.value.slice(0, dirVisibleCount.value))
 const hasMoreDir = computed(() => dirEntries.value.length > dirVisibleCount.value)
 const dirMatchedQuestCount = computed(() => {
-  if (!dirTerms.value.length) return catalogQuestTotal.value
+  if (!dirTerms.value.length) {
+    return completedOnly.value ? scopedQuestTotal.value : catalogQuestTotal.value
+  }
   return dirEntries.value.reduce((sum, entry) => sum + entry.quests.length, 0)
 })
 
@@ -1044,6 +1479,7 @@ watch(
 )
 
 onMounted(() => {
+  maybeBindCatalogRelease()
   if (storyStore.status === 'unavailable') void retryStoryCatalog()
   else void ensureStoryCatalog()
   refreshReadRecord()
@@ -1054,8 +1490,14 @@ onMounted(() => {
 })
 
 onActivated(() => {
+  maybeBindCatalogRelease()
+  applyProgressScopeIfChanged()
   refreshReadRecord()
   syncFromRoute()
+})
+
+onDeactivated(() => {
+  if (characterBrowserOpen.value) characterBrowserOpen.value = false
 })
 
 onBeforeUnmount(() => {
@@ -1068,7 +1510,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="ex">
+  <div
+    class="ex"
+    :data-progress-release="boundProgressRelease"
+    :data-manifest-release="manifestRelease"
+    :data-progress-scope-ready="progressScopeReady ? 'true' : 'false'"
+    :data-completed-only="completedOnly ? 'true' : 'false'"
+  >
     <header class="ex-header">
       <div class="ex-header-inner">
         <button type="button" class="ex-brand" aria-label="返回剧情检索首页" @click="goHome">
@@ -1117,7 +1565,7 @@ onBeforeUnmount(() => {
               class="ex-input ex-q"
               type="search"
               name="q"
-              placeholder="搜台词、任务名或关键词"
+              :placeholder="completedOnly ? '搜已完成剧情中的台词或关键词' : '搜台词、任务名或关键词'"
               autocomplete="off"
               autocapitalize="off"
               spellcheck="false"
@@ -1128,24 +1576,45 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="ex-filters">
-            <label class="ex-field">
-              <span class="ex-field-label">角色</span>
+            <div class="ex-field">
+              <div class="ex-field-head">
+                <label class="ex-field-label" for="ex-speaker">角色</label>
+                <button
+                  ref="characterEntryRef"
+                  type="button"
+                  class="ex-char-entry"
+                  data-testid="character-entry"
+                  aria-label="打开角色档案"
+                  aria-haspopup="dialog"
+                  aria-controls="character-browser-dialog"
+                  :aria-expanded="characterBrowserOpen"
+                  @click="openCharacterBrowser"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                    <circle cx="9" cy="8.2" r="3.2" />
+                    <path d="M3.5 19c.4-3.1 2.6-5 5.5-5s5.1 1.9 5.5 5" stroke-linecap="round" />
+                    <path d="M16 5.6a3 3 0 0 1 0 5.5M17.4 14.4c2 .6 3.3 2.2 3.6 4.6" stroke-linecap="round" />
+                  </svg>
+                  角色档案
+                </button>
+              </div>
               <input
+                id="ex-speaker"
                 v-model="speakerInput"
                 class="ex-input"
                 type="text"
                 name="speaker"
-                placeholder="完整角色名，如：隆沃尔德"
+                :placeholder="completedOnly ? '已完成的角色名' : '完整角色名，如：隆沃尔德'"
                 autocomplete="off"
                 spellcheck="false"
                 :maxlength="MAX_SPEAKER_LEN"
               />
-            </label>
+            </div>
             <label class="ex-field">
               <span class="ex-field-label">章节</span>
               <span class="ex-select-wrap">
                 <select v-model="chapterInput" class="ex-input ex-select" name="chapter" @change="onChapterChange">
-                  <option value="">全部章节</option>
+                  <option value="">{{ completedOnly ? '全部已完成章节' : '全部章节' }}</option>
                   <option v-if="chapterInput && !chapterOptionExists" :value="chapterInput">
                     章节 #{{ chapterInput }}
                   </option>
@@ -1170,10 +1639,38 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <p v-if="formHint" class="ex-form-hint" role="alert">{{ formHint }}</p>
+          <div class="ex-progress-bar" data-testid="progress-bar">
+            <button
+              type="button"
+              class="ex-progress-toggle"
+              :class="{ 'is-on': completedOnly }"
+              data-testid="progress-toggle"
+              aria-label="只看已完成"
+              :aria-pressed="completedOnly"
+              @click="toggleCompletedOnly"
+            >
+              <span class="ex-progress-switch" aria-hidden="true"><span class="ex-progress-dot"></span></span>
+              <span>只看已完成</span>
+            </button>
+            <template v-if="completedOnly">
+              <span class="ex-progress-meta" data-testid="progress-meta" role="status">{{ progressMetaText }}</span>
+              <span class="ex-progress-hint">仅显示已完成的剧情、角色与关注 · 点击“已完成”可撤销</span>
+              <button
+                type="button"
+                class="ex-progress-exit"
+                data-testid="progress-exit"
+                aria-label="退出只看已完成"
+                @click="exitCompletedOnly"
+              >
+                退出只看已完成
+              </button>
+            </template>
+            <span v-else class="ex-progress-hint">标记看过的任务，只看已完成内容</span>
+          </div>
         </form>
       </section>
 
-      <section v-if="continueCard" class="ex-continue" aria-label="继续阅读">
+      <section v-if="continueCard" class="ex-continue" aria-label="继续阅读" data-testid="continue-card">
         <span class="ex-continue-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M4.5 5.5c2.6-.9 5.1-.7 7.5.8 2.4-1.5 4.9-1.7 7.5-.8v12c-2.6-.9-5.1-.7-7.5.8-2.4-1.5-4.9-1.7-7.5-.8v-12Z" stroke-linejoin="round" />
@@ -1207,10 +1704,12 @@ onBeforeUnmount(() => {
         aria-labelledby="ex-results-title"
         :aria-busy="loading"
       >
+        <p class="ex-sr" role="status" aria-live="polite">{{ markAnnouncement }}</p>
         <div class="ex-section-head">
           <div>
             <h2 id="ex-results-title" class="ex-section-title">检索结果</h2>
-            <p class="ex-section-sub">
+            <p class="ex-section-sub" data-testid="results-summary">
+              <span v-if="completedOnly" class="ex-scope-tag" data-testid="results-scope-tag">只看已完成</span>
               <span v-if="loading">正在检索…</span>
               <template v-else-if="!error">
                 共 {{ total }} 条<span v-if="lastPage > 1"> · 第 {{ active.page }} / {{ lastPage }} 页</span><span v-if="resultVersion"> · 数据版本 {{ resultVersion }}</span>
@@ -1233,7 +1732,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-else-if="error" class="ex-state ex-state-error" role="alert">
+        <div
+          v-else-if="error"
+          class="ex-state ex-state-error"
+          :class="{ 'ex-progress-error': error.kind === 'progress' }"
+          :data-testid="error.kind === 'progress' ? 'results-progress-error' : 'results-error'"
+          role="alert"
+        >
           <span class="ex-state-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
               <path d="M12 3.5 21 19H3L12 3.5Z" stroke-linejoin="round" />
@@ -1244,7 +1749,36 @@ onBeforeUnmount(() => {
           <h3 class="ex-state-title">{{ error.title }}</h3>
           <p class="ex-state-desc">{{ error.detail }}</p>
           <div class="ex-state-actions">
-            <button type="button" class="ex-btn-primary" @click="retrySearch">重新检索</button>
+            <template v-if="error.kind === 'progress'">
+              <button
+                type="button"
+                class="ex-btn-primary ex-progress-reload"
+                data-testid="results-progress-reload"
+                @click="reloadProgressCatalog"
+              >
+                重新载入目录
+              </button>
+              <button
+                type="button"
+                class="ex-btn-ghost ex-progress-exit-tip"
+                data-testid="results-progress-exit"
+                @click="exitCompletedOnly"
+              >
+                退出只看已完成
+              </button>
+            </template>
+            <template v-else>
+              <button type="button" class="ex-btn-primary" data-testid="search-retry" @click="retrySearch">重新检索</button>
+              <button
+                v-if="completedOnly"
+                type="button"
+                class="ex-btn-ghost ex-progress-exit-tip"
+                data-testid="results-progress-exit"
+                @click="exitCompletedOnly"
+              >
+                退出只看已完成
+              </button>
+            </template>
           </div>
         </div>
 
@@ -1254,17 +1788,55 @@ onBeforeUnmount(() => {
               <article class="ex-hit">
                 <div class="ex-hit-top">
                   <span class="ex-kind" :class="kindTone(hit.item.kind)">{{ kindLabel(hit.item.kind) }}</span>
-                  <span
-                    v-if="speakerLabel(hit.item)"
-                    class="ex-hit-speaker"
-                    :class="{ 'is-narrator': !hit.item.speaker.trim() }"
-                  >{{ speakerLabel(hit.item) }}</span>
+                  <template v-if="speakerLabel(hit.item)">
+                    <button
+                      v-if="trackableSpeaker(hit.item)"
+                      type="button"
+                      class="ex-hit-speaker ex-hit-speaker-btn"
+                      :class="{ 'is-active': isActiveSpeaker(trackableSpeaker(hit.item)) }"
+                      :data-speaker="trackableSpeaker(hit.item)"
+                      :aria-label="`只看「${trackableSpeaker(hit.item)}」的台词`"
+                      :aria-pressed="isActiveSpeaker(trackableSpeaker(hit.item))"
+                      :title="isActiveSpeaker(trackableSpeaker(hit.item)) ? '当前已按该角色筛选' : `只看 ${trackableSpeaker(hit.item)} 的台词`"
+                      @click="trackSpeaker(hit.item)"
+                    >
+                      <span class="ex-hit-speaker-name">{{ speakerLabel(hit.item) }}</span>
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                        <circle cx="10.5" cy="10.5" r="5.8" />
+                        <path d="m15 15 4 4M8.2 10.5h4.6" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                    <span
+                      v-else
+                      class="ex-hit-speaker"
+                      :class="{ 'is-narrator': !hit.item.speaker.trim() }"
+                    >{{ speakerLabel(hit.item) }}</span>
+                  </template>
+                  <button
+                    type="button"
+                    class="ex-mark-btn ex-hit-mark"
+                    :class="{ 'is-completed': questCompleted(hit.item.questId) }"
+                    data-testid="hit-mark"
+                    :data-quest-id="hit.item.questId"
+                    :data-completed="questCompleted(hit.item.questId) ? 'true' : 'false'"
+                    :aria-pressed="questCompleted(hit.item.questId)"
+                    :aria-label="markLabel(hit.item.questId, hit.item.questName)"
+                    :title="markTitle(hit.item.questId, hit.item.questName)"
+                    :disabled="!canMarkQuests"
+                    @click="toggleQuestCompleted(hit.item.questId, hit.item.questName)"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <circle cx="12" cy="12" r="8" />
+                      <path v-if="questCompleted(hit.item.questId)" d="m8.4 12.2 2.4 2.4 4.8-5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span class="ex-mark-text">{{ questCompleted(hit.item.questId) ? '已完成' : '标记完成' }}</span>
+                  </button>
                 </div>
                 <p class="ex-hit-text"><template v-for="(seg, index) in hit.segments" :key="index"><mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></p>
                 <div class="ex-hit-foot">
                   <div class="ex-hit-source">
                     <span class="ex-hit-quest">#{{ hit.item.questId }} {{ hit.item.questName || '未命名任务' }}</span>
-                    <span class="ex-hit-chapter">{{ formatChapterLabel(hit.item.chapterId, hit.item.chapterTitle) }}</span>
+                    <span class="ex-hit-chapter">{{ safeChapterLabel(hit.item.chapterId, hit.item.chapterTitle) }}</span>
                   </div>
                   <button
                     type="button"
@@ -1323,6 +1895,82 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div
+          v-else-if="completedOnly && !progressScopeReady"
+          class="ex-state ex-state-empty ex-progress-empty"
+          data-testid="results-progress-empty"
+        >
+          <span class="ex-state-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+              <circle cx="10.8" cy="10.8" r="6.3" />
+              <path d="m15.6 15.6 4.2 4.2M8.6 10.8h4.4" stroke-linecap="round" />
+            </svg>
+          </span>
+          <h3 class="ex-state-title">{{ resultsProgressGuidance.title }}</h3>
+          <p class="ex-state-desc">{{ resultsProgressGuidance.desc }}</p>
+          <div class="ex-state-actions">
+            <button
+              v-if="resultsProgressGuidance.showReload"
+              type="button"
+              class="ex-btn-primary ex-progress-reload"
+              data-testid="results-progress-reload"
+              @click="reloadProgressCatalog"
+            >
+              重新载入目录
+            </button>
+            <button
+              v-if="resultsProgressGuidance.showExit"
+              type="button"
+              class="ex-btn-ghost ex-progress-exit-tip"
+              data-testid="results-progress-exit"
+              @click="exitCompletedOnly"
+            >
+              退出只看已完成
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-else-if="completedOnly"
+          class="ex-state ex-state-empty ex-progress-empty"
+          data-testid="results-progress-empty"
+        >
+          <span class="ex-state-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+              <circle cx="10.8" cy="10.8" r="6.3" />
+              <path d="m15.6 15.6 4.2 4.2M8.6 10.8h4.4" stroke-linecap="round" />
+            </svg>
+          </span>
+          <h3 class="ex-state-title">{{ resultsProgressGuidance.title }}</h3>
+          <p class="ex-state-desc">{{ resultsProgressGuidance.desc }}</p>
+          <div class="ex-state-actions">
+            <template v-if="completedIds.length === 0">
+              <button
+                type="button"
+                class="ex-btn-primary ex-progress-exit-tip"
+                data-testid="results-progress-exit"
+                @click="exitCompletedOnly"
+              >
+                退出只看已完成
+              </button>
+            </template>
+            <template v-else>
+              <button v-if="canNarrowClear" type="button" class="ex-btn-primary" @click="dropNarrowFilters">
+                去掉角色 / 章节筛选
+              </button>
+              <button type="button" class="ex-btn-ghost" @click="clearAllAndFocus">清除检索</button>
+              <button
+                type="button"
+                class="ex-btn-ghost ex-progress-exit-tip"
+                data-testid="results-progress-exit"
+                @click="exitCompletedOnly"
+              >
+                退出只看已完成
+              </button>
+            </template>
+          </div>
+        </div>
+
         <div v-else class="ex-state ex-state-empty">
           <span class="ex-state-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -1345,8 +1993,14 @@ onBeforeUnmount(() => {
         <div class="ex-section-head">
           <div>
             <h2 id="ex-dir-title" class="ex-section-title">剧情目录</h2>
-            <p class="ex-section-sub">
-              <template v-if="catalogReady">共 {{ catalogChapters.length }} 章 · {{ catalogQuestTotal.toLocaleString() }} 个任务</template>
+            <p class="ex-section-sub" data-testid="directory-stats">
+              <template v-if="completedOnly">
+                <template v-if="catalogLoading">正在载入已完成的剧情范围…</template>
+                <template v-else-if="catalogUnavailable">只看已完成 · 剧情目录暂不可用</template>
+                <template v-else-if="!progressScopeReady">只看已完成 · 等待目录载入…</template>
+                <template v-else>只看已完成 · {{ scopedChapters.length }} 章 · {{ scopedQuestTotal.toLocaleString() }} 个任务</template>
+              </template>
+              <template v-else-if="catalogReady">共 {{ catalogChapters.length }} 章 · {{ catalogQuestTotal.toLocaleString() }} 个任务</template>
               <template v-else>按章节与分类篇浏览全部剧情</template>
             </p>
           </div>
@@ -1365,9 +2019,24 @@ onBeforeUnmount(() => {
             </svg>
           </span>
           <h3 class="ex-state-title">剧情目录暂时不可用</h3>
-          <p class="ex-state-desc">本地剧情数据包未能载入；台词检索仍可正常使用。</p>
+          <p class="ex-state-desc">
+            {{
+              completedOnly
+                ? '剧情目录未能载入，无法确定已完成范围；请重新载入目录，或退出只看已完成后继续使用普通检索。'
+                : '本地剧情数据包未能载入；台词检索仍可正常使用。'
+            }}
+          </p>
           <div class="ex-state-actions">
             <button type="button" class="ex-btn-primary" @click="retryCatalog">重新载入目录</button>
+            <button
+              v-if="completedOnly"
+              type="button"
+              class="ex-btn-ghost ex-progress-exit-tip"
+              data-testid="directory-progress-exit"
+              @click="exitCompletedOnly"
+            >
+              退出只看已完成
+            </button>
           </div>
         </div>
 
@@ -1386,7 +2055,7 @@ onBeforeUnmount(() => {
                 v-model="dirFilter"
                 type="search"
                 name="directory-filter"
-                placeholder="筛选任务名或章节，如：双剑师"
+                :placeholder="completedOnly ? '筛选已完成的任务名或章节' : '筛选任务名或章节，如：双剑师'"
                 autocomplete="off"
                 spellcheck="false"
                 maxlength="60"
@@ -1408,19 +2077,64 @@ onBeforeUnmount(() => {
             </p>
           </div>
 
-          <div v-if="!dirEntries.length" class="ex-state ex-state-empty">
-            <span class="ex-state-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
-                <path d="M4.5 5.5c2.6-.9 5.1-.7 7.5.8 2.4-1.5 4.9-1.7 7.5-.8v12c-2.6-.9-5.1-.7-7.5.8-2.4-1.5-4.9-1.7-7.5-.8v-12Z" stroke-linejoin="round" />
-                <path d="M9.5 12h5" stroke-linecap="round" />
-              </svg>
-            </span>
-            <h3 class="ex-state-title">目录里没有匹配项</h3>
-            <p class="ex-state-desc">没有找到与“{{ dirFilter.trim() }}”匹配的任务名或章节名。可以换个词，或直接在上方检索台词。</p>
-            <div class="ex-state-actions">
-              <button type="button" class="ex-btn-ghost" @click="clearDirFilter">清除目录筛选</button>
+          <template v-if="!dirEntries.length">
+            <div
+              v-if="completedOnly"
+              class="ex-state ex-state-empty ex-progress-empty"
+              data-testid="directory-progress-empty"
+            >
+              <span class="ex-state-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <path d="M4.5 5.5c2.6-.9 5.1-.7 7.5.8 2.4-1.5 4.9-1.7 7.5-.8v12c-2.6-.9-5.1-.7-7.5.8-2.4-1.5-4.9-1.7-7.5-.8v-12Z" stroke-linejoin="round" />
+                  <path d="M9.5 12h5" stroke-linecap="round" />
+                </svg>
+              </span>
+              <h3 class="ex-state-title">{{ directoryProgressGuidance.title }}</h3>
+              <p class="ex-state-desc">{{ directoryProgressGuidance.desc }}</p>
+              <div class="ex-state-actions">
+                <button
+                  v-if="directoryProgressGuidance.showClearFilter"
+                  type="button"
+                  class="ex-btn-primary"
+                  @click="clearDirFilter"
+                >
+                  清除目录筛选
+                </button>
+                <button
+                  v-if="directoryProgressGuidance.showReload"
+                  type="button"
+                  class="ex-btn-primary ex-progress-reload"
+                  data-testid="directory-progress-reload"
+                  @click="reloadProgressCatalog"
+                >
+                  重新载入目录
+                </button>
+                <button
+                  v-if="directoryProgressGuidance.showExit"
+                  type="button"
+                  class="ex-progress-exit-tip"
+                  :class="progressScopeReady && completedIds.length === 0 ? 'ex-btn-primary' : 'ex-btn-ghost'"
+                  data-testid="directory-progress-exit"
+                  @click="exitCompletedOnly"
+                >
+                  退出只看已完成
+                </button>
+              </div>
             </div>
-          </div>
+            <div v-else class="ex-state ex-state-empty">
+              <span class="ex-state-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <path d="M4.5 5.5c2.6-.9 5.1-.7 7.5.8 2.4-1.5 4.9-1.7 7.5-.8v12c-2.6-.9-5.1-.7-7.5.8-2.4-1.5-4.9-1.7-7.5-.8v-12Z" stroke-linejoin="round" />
+                  <path d="M9.5 12h5" stroke-linecap="round" />
+                </svg>
+              </span>
+              <h3 class="ex-state-title">目录里没有匹配项</h3>
+              <p class="ex-state-desc">没有找到与“{{ dirFilter.trim() }}”匹配的任务名或章节名。可以换个词，或直接在上方检索台词。</p>
+              <div class="ex-state-actions">
+                <button type="button" class="ex-btn-ghost" @click="clearDirFilter">清除目录筛选</button>
+              </div>
+            </div>
+          </template>
 
           <template v-else>
             <ul class="ex-chapters">
@@ -1450,10 +2164,34 @@ onBeforeUnmount(() => {
                   class="ex-chapter-panel"
                 >
                   <ul class="ex-quest-list">
-                    <li v-for="quest in visibleQuests(entry)" :key="quest.id">
+                    <li
+                      v-for="quest in visibleQuests(entry)"
+                      :key="quest.id"
+                      class="ex-quest-row"
+                      :data-quest-id="quest.id"
+                    >
                       <button type="button" class="ex-quest" @click="readQuest(quest)">
                         <span class="ex-quest-name"><template v-for="(seg, index) in highlightSegments(quest.name, dirTerms)" :key="index"><mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></span>
                         <span class="ex-quest-id">#{{ quest.id }}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="ex-mark-btn ex-quest-mark"
+                        :class="{ 'is-completed': questCompleted(quest.id) }"
+                        data-testid="quest-mark"
+                        :data-quest-id="quest.id"
+                        :data-completed="questCompleted(quest.id) ? 'true' : 'false'"
+                        :aria-pressed="questCompleted(quest.id)"
+                        :aria-label="markLabel(quest.id, quest.name)"
+                        :title="markTitle(quest.id, quest.name)"
+                        :disabled="!canMarkQuests"
+                        @click="toggleQuestCompleted(quest.id, quest.name)"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                          <circle cx="12" cy="12" r="8" />
+                          <path v-if="questCompleted(quest.id)" d="m8.4 12.2 2.4 2.4 4.8-5" stroke-linecap="round" stroke-linejoin="round" />
+                        </svg>
+                        <span class="ex-mark-text">{{ questCompleted(quest.id) ? '已完成' : '标记完成' }}</span>
                       </button>
                     </li>
                   </ul>
@@ -1477,6 +2215,16 @@ onBeforeUnmount(() => {
         </template>
       </section>
     </main>
+
+    <CharacterBrowser
+      v-if="characterBrowserOpen"
+      :endpoint="CHARACTERS_ENDPOINT"
+      :chapter="characterScopeChapter"
+      :chapter-label="characterScopeLabel"
+      :active-speaker="active.speaker"
+      @close="closeCharacterBrowser"
+      @select="filterByCharacter"
+    />
 
     <footer class="ex-footer">
       <div class="ex-footer-inner">
@@ -1892,6 +2640,45 @@ onBeforeUnmount(() => {
   letter-spacing: 0.14em;
 }
 
+.ex-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.ex-char-entry {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid rgba(216, 184, 122, 0.24);
+  border-radius: 999px;
+  background: rgba(216, 184, 122, 0.055);
+  color: var(--ex-gold-strong);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.ex-char-entry svg {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.ex-char-entry:hover {
+  border-color: rgba(216, 184, 122, 0.55);
+  background: rgba(216, 184, 122, 0.12);
+}
+
 .ex-select-wrap {
   position: relative;
   display: block;
@@ -1945,6 +2732,181 @@ onBeforeUnmount(() => {
   color: var(--ex-danger);
   font-size: 13px;
   line-height: 1.6;
+}
+
+/* ---------- completed-only progress bar & completion marks ---------- */
+
+.ex-progress-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(160, 178, 205, 0.14);
+}
+
+.ex-progress-toggle {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 11px 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--ex-line-soft);
+  border-radius: 999px;
+  background: rgba(18, 25, 36, 0.7);
+  color: var(--ex-text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.ex-progress-toggle:hover {
+  border-color: rgba(216, 184, 122, 0.42);
+  color: var(--ex-gold-strong);
+}
+
+.ex-progress-toggle.is-on {
+  border-color: rgba(216, 184, 122, 0.55);
+  background: rgba(216, 184, 122, 0.14);
+  color: var(--ex-gold-strong);
+}
+
+.ex-progress-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid rgba(160, 178, 205, 0.32);
+  border-radius: 999px;
+  background: rgba(8, 12, 18, 0.65);
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.ex-progress-dot {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ex-text-dim);
+  transition: transform 0.16s ease, background-color 0.16s ease;
+}
+
+.ex-progress-toggle.is-on .ex-progress-switch {
+  border-color: rgba(216, 184, 122, 0.6);
+  background: rgba(216, 184, 122, 0.18);
+}
+
+.ex-progress-toggle.is-on .ex-progress-dot {
+  transform: translateX(12px);
+  background: var(--ex-gold-strong);
+}
+
+.ex-progress-meta {
+  color: var(--ex-gold-strong);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.ex-progress-hint {
+  color: var(--ex-text-dim);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.ex-progress-exit {
+  flex: 0 0 auto;
+  min-height: 36px;
+  margin-left: auto;
+  padding: 0 11px;
+  border: 1px solid rgba(216, 184, 122, 0.36);
+  border-radius: 9px;
+  background: rgba(216, 184, 122, 0.08);
+  color: var(--ex-gold-strong);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.ex-progress-exit:hover {
+  border-color: rgba(216, 184, 122, 0.65);
+  background: rgba(216, 184, 122, 0.15);
+}
+
+.ex-scope-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 6px;
+  padding: 1px 7px;
+  border: 1px solid rgba(216, 184, 122, 0.35);
+  border-radius: 999px;
+  background: rgba(216, 184, 122, 0.12);
+  color: var(--ex-gold-strong);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.7;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
+.ex-mark-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 0 9px;
+  border: 1px solid var(--ex-line-soft);
+  border-radius: 9px;
+  background: rgba(13, 19, 28, 0.62);
+  color: var(--ex-text-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease, background-color 0.16s ease;
+}
+
+.ex-mark-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.ex-mark-btn:hover:not(:disabled) {
+  border-color: rgba(216, 184, 122, 0.48);
+  color: var(--ex-gold-strong);
+  background: rgba(216, 184, 122, 0.08);
+}
+
+.ex-mark-btn.is-completed {
+  border-color: rgba(216, 184, 122, 0.48);
+  background: rgba(216, 184, 122, 0.13);
+  color: var(--ex-gold-strong);
+}
+
+.ex-mark-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.ex-hit-mark {
+  flex: 0 0 auto;
+  margin-left: auto;
+  align-self: center;
 }
 
 /* ---------- continue reading ---------- */
@@ -2264,6 +3226,50 @@ onBeforeUnmount(() => {
   color: var(--ex-text-dim);
   font-weight: 500;
   font-style: italic;
+}
+
+.ex-hit-speaker-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  margin: -4px 0 -4px -6px;
+  padding: 0 7px 0 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ex-gold-strong);
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.ex-hit-speaker-btn svg {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  color: var(--ex-gold-dim);
+  transition: color 0.16s ease;
+}
+
+.ex-hit-speaker-btn:hover {
+  border-color: rgba(216, 184, 122, 0.34);
+  background: rgba(216, 184, 122, 0.09);
+}
+
+.ex-hit-speaker-btn:hover svg,
+.ex-hit-speaker-btn.is-active svg {
+  color: var(--ex-gold-strong);
+}
+
+.ex-hit-speaker-btn.is-active {
+  border-color: rgba(216, 184, 122, 0.46);
+  background: rgba(216, 184, 122, 0.14);
+  color: var(--ex-gold-strong);
 }
 
 .ex-hit-text {
@@ -2707,6 +3713,23 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
+.ex-quest-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ex-quest-row .ex-quest {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.ex-quest-mark {
+  flex: 0 0 auto;
+}
+
 .ex-quest {
   width: 100%;
   min-height: 44px;
@@ -2938,6 +3961,37 @@ onBeforeUnmount(() => {
 
   .ex-read-btn {
     justify-content: center;
+  }
+}
+
+@media (max-width: 639px) {
+  .ex-field-head {
+    min-height: 36px;
+  }
+
+  .ex-char-entry {
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .ex-hit-speaker-btn {
+    min-height: 40px;
+    margin: -6px 0 -6px -8px;
+    padding: 0 8px;
+  }
+
+  .ex-progress-toggle,
+  .ex-progress-exit {
+    min-height: 44px;
+  }
+
+  .ex-mark-btn {
+    min-height: 44px;
+  }
+
+  .ex-hit-mark {
+    padding: 0 10px;
   }
 }
 

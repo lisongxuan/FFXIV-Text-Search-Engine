@@ -10,6 +10,32 @@ import {
   watch,
 } from 'vue'
 import LineTranslations from './LineTranslations.vue'
+import ReadingShelf from './ReadingShelf.vue'
+import { useProgress } from './progress'
+import { storyStore } from './storyBridge'
+import {
+  MAX_FAVORITES,
+  MAX_RECENT,
+  MAX_STORED_NAME,
+  MAX_STORED_SPEAKER,
+  MAX_STORED_TEXT,
+  MAX_STORED_VERSION,
+  SHELF_STORAGE_NOTICES,
+  combineShelfIssues,
+  createDefaultReadingPreferences,
+  favoriteKey,
+  loadFavorites,
+  loadPreferences,
+  loadRecent,
+  normalizePreferences,
+  saveFavorites,
+  savePreferences,
+  saveRecent,
+  shelfIssueNotice,
+  type FavoriteLine,
+  type ReadingPreferences,
+  type RecentRead,
+} from './readingShelf'
 
 /* ==========================================================================
  * Public contract
@@ -27,7 +53,11 @@ interface StoryReaderProps {
 }
 
 const props = defineProps<StoryReaderProps>()
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'release', release: string): void
+}>()
+const progress = useProgress()
 
 interface StoryManifest {
   schema: 1
@@ -604,9 +634,59 @@ const savedProgress = ref<SavedProgress | null>(null)
 /** Zero-based beat whose translation panel is open (at most one at a time). */
 const openTranslationBeat = ref<number | null>(null)
 
+/* Reading shelf: local favorites, recent tasks and reader preferences. */
+const initialPrefsLoad = loadPreferences()
+const initialFavoritesLoad = loadFavorites()
+const initialRecentLoad = loadRecent()
+const prefs = ref<ReadingPreferences>(initialPrefsLoad.value)
+const favoriteEntries = ref<FavoriteLine[]>(initialFavoritesLoad.value)
+const recentEntries = ref<RecentRead[]>(initialRecentLoad.value)
+const initialShelfIssue = combineShelfIssues(
+  initialPrefsLoad.issue,
+  initialFavoritesLoad.issue,
+  initialRecentLoad.issue,
+)
+const storageUnavailable = initialShelfIssue === 'unavailable'
+const storageNotice = ref(initialShelfIssue ? shelfIssueNotice(initialShelfIssue) : '')
+const shelfOpen = ref(false)
+const shelfAnchorBeat = ref<number | null>(null)
+const shelfRef = ref<{ dismissTopLayer: () => boolean } | null>(null)
+const shelfToggleRef = ref<HTMLButtonElement | null>(null)
+/** 阅读中删除/清空当前任务的近期记录后，切走或重新打开前不再自动写回。 */
+let recentSuppressedKey: string | null = null
+
+/* Progress mode ("只看已完成"), internal access guard & optional source choices. */
+const progressEnabled = computed(() => progress.enabled.value)
+const progressBound = computed(
+  () => !!manifest.value && progress.release.value === manifest.value.release,
+)
+const lockedQuestId = ref<number | null>(null)
+const lockedHeadingRef = ref<HTMLElement | null>(null)
+let lockedTargetSpec: TargetRequest | null = null
+const currentCompleted = computed(() => {
+  const current = quest.value
+  if (!current || !progressBound.value) return false
+  return progress.completed(current.id)
+})
+/** Source choice lines for the current quest, keyed by decimal zero-based beat string. */
+const choiceOptions = ref<Record<string, string[]>>({})
+let choicesRun = 0
+let choicesAbort: AbortController | null = null
+const choicesCache = new Map<string, Record<string, string[]>>()
+
 /* ==========================================================================
  * Derived data
  * ========================================================================== */
+
+/** Single access rule for every quest id the reader may load, show or announce. */
+function isQuestAllowed(id: number): boolean {
+  if (!Number.isInteger(id) || id < 0) return false
+  if (!progress.enabled.value) return true
+  const currentManifest = manifest.value
+  if (!currentManifest) return false
+  if (progress.release.value !== currentManifest.release) return false
+  return progress.allows(id)
+}
 
 const versionLabel = computed(() => (manifest.value ? manifest.value.version.trim() || '未标注' : '—'))
 const releaseLabel = computed(() => manifest.value?.release ?? '')
@@ -625,6 +705,21 @@ const savedProgressName = computed(() => savedProgress.value?.name.trim() || '�
 const savedProgressSameRelease = computed(
   () => !!savedProgress.value && !!manifest.value && savedProgress.value.release === manifest.value.release,
 )
+const showContinueCard = computed(() => {
+  const saved = savedProgress.value
+  if (!saved) return false
+  if (!progress.enabled.value) return true
+  const currentManifest = manifest.value
+  if (!currentManifest) return false
+  if (saved.release !== currentManifest.release) return false
+  return isQuestAllowed(saved.questId)
+})
+const rootThemeClasses = computed(() => [
+  `theme-${prefs.value.theme}`,
+  `font-${prefs.value.fontSize}`,
+  `lh-${prefs.value.lineHeight}`,
+  prefs.value.theme === 'ink' ? '' : 'is-light-theme',
+])
 
 const catalogStats = computed(() => {
   const value = catalog.value
@@ -632,6 +727,24 @@ const catalogStats = computed(() => {
   let quests = 0
   for (const chapter of value.chapters) quests += chapter.quests.length
   return { chapters: value.chapters.length, quests }
+})
+const visibleCatalogStats = computed(() => {
+  const value = catalog.value
+  if (!value) return { chapters: 0, quests: 0 }
+  if (!progress.enabled.value) return { chapters: value.chapters.length, quests: catalogStats.value.quests }
+  let chapters = 0
+  let quests = 0
+  for (const chapter of value.chapters) {
+    let count = 0
+    for (const item of chapter.quests) {
+      if (isQuestAllowed(item.id)) count += 1
+    }
+    if (count > 0) {
+      chapters += 1
+      quests += count
+    }
+  }
+  return { chapters, quests }
 })
 
 /** Catalog order is authoritative — never sort. Flat list drives prev / next. */
@@ -642,6 +755,7 @@ const flatQuests = computed<CatalogQuest[]>(() => {
   const seen = new Set<number>()
   for (const chapter of value.chapters) {
     for (const item of chapter.quests) {
+      if (!isQuestAllowed(item.id)) continue
       if (!seen.has(item.id)) {
         seen.add(item.id)
         output.push(item)
@@ -664,7 +778,11 @@ const nextEntry = computed<CatalogQuest | null>(() =>
     ? flatQuests.value[currentIndex.value + 1]
     : null,
 )
-const canPager = computed(() => catalog.value !== null && currentIndex.value >= 0 && flatQuests.value.length > 0)
+const canPager = computed(() => {
+  if (catalog.value === null || currentIndex.value < 0 || flatQuests.value.length === 0) return false
+  if (progress.enabled.value) return flatQuests.value.length > 1
+  return true
+})
 
 const currentChapter = computed<CatalogChapter | null>(() => {
   const id = currentQuestId.value
@@ -896,12 +1014,17 @@ const filteredChapters = computed<FilteredChapter[]>(() => {
   const value = catalog.value
   if (!value) return []
   const lowerQuery = normalizedQuery.value
+  const restricted = progress.enabled.value
   const output: FilteredChapter[] = []
   for (const chapter of value.chapters) {
     const title = chapter.title || '未命名章节'
+    const chapterQuests = restricted
+      ? chapter.quests.filter((item) => isQuestAllowed(item.id))
+      : chapter.quests
+    if (restricted && chapterQuests.length === 0) continue
     const chapterMatched = lowerQuery.length > 0 && title.toLowerCase().includes(lowerQuery)
     const quests: FilteredQuest[] = []
-    for (const item of chapter.quests) {
+    for (const item of chapterQuests) {
       const name = item.name || '未命名任务'
       const included = lowerQuery.length === 0 || chapterMatched || name.toLowerCase().includes(lowerQuery)
       if (!included) continue
@@ -923,7 +1046,7 @@ const filteredChapters = computed<FilteredChapter[]>(() => {
 
 const filteredQuestTotal = computed(() => filteredChapters.value.reduce((total, item) => total + item.quests.length, 0))
 
-const defaultExpandAll = computed(() => catalogStats.value.quests <= SMALL_CATALOG_QUEST_LIMIT)
+const defaultExpandAll = computed(() => visibleCatalogStats.value.quests <= SMALL_CATALOG_QUEST_LIMIT)
 
 function isChapterExpanded(chapter: CatalogChapter): boolean {
   if (isFiltering.value) return true
@@ -990,6 +1113,9 @@ function syncFromProps(): void {
   const rawId = props.questId
   const id = normalizeQuestId(rawId)
   if (id === null) {
+    clearLockedState()
+    cancelChoices()
+    choiceOptions.value = {}
     invalidQuestNotice.value = rawId !== undefined && rawId !== null ? '链接中的任务编号无效，请从目录重新选择任务。' : ''
     targetSpec.value = null
     openTranslationBeat.value = null
@@ -1003,6 +1129,11 @@ function syncFromProps(): void {
     resetLocate()
     return
   }
+  if (!isQuestAllowed(id)) {
+    showQuestLocked(id, buildTargetRequest(id))
+    return
+  }
+  clearLockedState()
   invalidQuestNotice.value = ''
   targetSpec.value = buildTargetRequest(id)
 
@@ -1033,6 +1164,9 @@ async function init(): Promise<void> {
   manifestLoading.value = true
   manifestError.value = ''
   manifest.value = null
+  clearLockedState()
+  cancelChoices()
+  choiceOptions.value = {}
   expandedRuns.clear()
   openTranslationBeat.value = null
   catalogLoading.value = false
@@ -1055,6 +1189,8 @@ async function init(): Promise<void> {
     const value = validateManifest(raw)
     manifest.value = value
     manifestLoading.value = false
+    // Let App.vue align the reader key with the manifest this instance actually loaded.
+    emit('release', value.release)
     void loadCatalog()
     syncFromProps()
   } catch (error) {
@@ -1062,6 +1198,20 @@ async function init(): Promise<void> {
     manifestLoading.value = false
     manifestError.value = describeError(error, 'manifest')
   }
+}
+
+/**
+ * Canonical progress binding belongs to App.vue once the shared catalog is ready.
+ * Keep standalone-reader binding, but never let a late/old reader overwrite a
+ * newer release (loading) or a different ready store release.
+ */
+function bindReaderRelease(release: string): void {
+  if (storyStore.status === 'loading') return
+  if (storyStore.status === 'ready') {
+    const storeRelease = storyStore.manifest?.release ?? ''
+    if (storeRelease !== release) return
+  }
+  progress.bindRelease(release)
 }
 
 async function loadCatalog(): Promise<void> {
@@ -1080,6 +1230,10 @@ async function loadCatalog(): Promise<void> {
     catalog.value = parsed
     catalogLoading.value = false
     catalogError.value = ''
+    // Catalog is successfully validated: bind only when this reader is still the
+    // canonical release (standalone reader or matching shared store). A stale reader
+    // must never rebind an older release after App.vue has moved to a newer one.
+    bindReaderRelease(value.release)
     chapterOverrides.clear()
     void nextTick(() => {
       ensureCurrentChapterExpanded()
@@ -1095,15 +1249,32 @@ async function loadCatalog(): Promise<void> {
 
 function applyQuestData(value: StoryQuest, run: number): void {
   if (disposed || run !== questRun) return
+  if (!isQuestAllowed(value.id)) {
+    showQuestLocked(
+      value.id,
+      targetSpec.value && targetSpec.value.questId === value.id ? targetSpec.value : null,
+    )
+    return
+  }
+  clearLockedState()
   quest.value = value
   questLoading.value = false
   questError.value = ''
   const focusReader = pendingFocusReader
   pendingFocusReader = false
+  loadChoicesForQuest(value)
   void nextTick(() => {
     if (disposed || run !== questRun) return
+    if (!isQuestAllowed(value.id)) {
+      showQuestLocked(
+        value.id,
+        targetSpec.value && targetSpec.value.questId === value.id ? targetSpec.value : null,
+      )
+      return
+    }
     applyLocator()
     if (focusReader) focusReaderHeading()
+    recordRecentRead(highlightIndex.value ?? computeVisibleBeatIndex() ?? findFirstFavoritableBeatIndex(value))
     scheduleProgressSave(80)
   })
 }
@@ -1111,6 +1282,17 @@ function applyQuestData(value: StoryQuest, run: number): void {
 async function openQuest(id: number): Promise<void> {
   const currentManifest = manifest.value
   if (!currentManifest) return
+  if (!isQuestAllowed(id)) {
+    showQuestLocked(
+      id,
+      targetSpec.value && targetSpec.value.questId === id ? targetSpec.value : null,
+    )
+    return
+  }
+  clearLockedState()
+  cancelChoices()
+  choiceOptions.value = {}
+  recentSuppressedKey = null
   const run = ++questRun
   questAbort?.abort()
   const controller = new AbortController()
@@ -1502,6 +1684,7 @@ function saveProgressNow(): void {
   const currentQuest = quest.value
   const currentManifest = manifest.value
   if (!currentQuest || !currentManifest) return
+  if (!isQuestAllowed(currentQuest.id)) return
   const beat = computeVisibleBeatIndex()
   if (beat === null) return
   const data: SavedProgress = {
@@ -1511,21 +1694,21 @@ function saveProgressNow(): void {
     name: currentQuest.name,
   }
   const previous = savedProgress.value
-  if (
-    previous &&
+  const unchanged =
+    !!previous &&
     previous.questId === data.questId &&
     previous.beat === data.beat &&
     previous.release === data.release &&
     previous.name === data.name
-  ) {
-    return
+  if (!unchanged) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(PROGRESS_KEY, JSON.stringify(data))
+    } catch {
+      /* Storage unavailable or full — progress is best-effort. */
+    }
+    savedProgress.value = data
   }
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(PROGRESS_KEY, JSON.stringify(data))
-  } catch {
-    /* Storage unavailable or full — progress is best-effort. */
-  }
-  savedProgress.value = data
+  recordRecentRead(beat)
 }
 
 function scheduleProgressSave(delay = 100): void {
@@ -1542,6 +1725,555 @@ function flushProgressSave(): void {
     progressTimer = 0
   }
   saveProgressNow()
+}
+
+/* ==========================================================================
+ * Reading shelf: local favorites, recent tasks, preferences & panel
+ * ========================================================================== */
+
+function isFavoritableBeat(beat: StoryBeat | undefined | null): boolean {
+  if (!beat) return false
+  if (
+    beat.kind !== 0 &&
+    beat.kind !== 1 &&
+    beat.kind !== 2 &&
+    beat.kind !== 3 &&
+    beat.kind !== 8
+  ) {
+    return false
+  }
+  return displayText(beat.text).trim().length > 0
+}
+
+function isFavoritableIndex(index: number): boolean {
+  const currentQuest = quest.value
+  if (!currentQuest || !Number.isInteger(index) || index < 0 || index >= currentQuest.beats.length) {
+    return false
+  }
+  return isFavoritableBeat(currentQuest.beats[index])
+}
+
+function favoriteSpeakerForBeat(beat: StoryBeat): string {
+  if (beat.kind === 3 || beat.kind === 8) {
+    const speaker = resolveSpeaker(beat.speaker)
+    return speaker.narration ? '' : speaker.name.slice(0, MAX_STORED_SPEAKER)
+  }
+  return beat.speaker.trim().slice(0, MAX_STORED_SPEAKER)
+}
+
+function findFirstFavoritableBeatIndex(value: StoryQuest): number | null {
+  for (let i = 0; i < value.beats.length; i += 1) {
+    if (isFavoritableBeat(value.beats[i])) return i
+  }
+  return null
+}
+
+function shelfExcerpt(text: string, max = 64): string {
+  const clean = (text || '').replace(/\s+/g, ' ').trim()
+  if (!clean) return '（无文本摘录）'
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean
+}
+
+function reportStorageWriteFailure(): void {
+  storageNotice.value = storageUnavailable
+    ? SHELF_STORAGE_NOTICES.unavailable
+    : SHELF_STORAGE_NOTICES.writeFailed
+}
+
+const favoriteKeySet = computed(
+  () => new Set(favoriteEntries.value.map((entry) => favoriteKey(entry))),
+)
+/** In completed-only mode, shelf lists only expose allowed tasks (normal mode keeps everything). */
+const visibleFavorites = computed(() =>
+  favoriteEntries.value.filter((entry) => isQuestAllowed(entry.questId)),
+)
+const visibleRecent = computed(() =>
+  recentEntries.value.filter((entry) => isQuestAllowed(entry.questId)),
+)
+const hiddenFavoritesCount = computed(() =>
+  Math.max(0, favoriteEntries.value.length - visibleFavorites.value.length),
+)
+const hiddenRecentCount = computed(() =>
+  Math.max(0, recentEntries.value.length - visibleRecent.value.length),
+)
+
+function isLineFavorited(index: number): boolean {
+  const currentQuest = quest.value
+  const release = manifest.value?.release
+  if (!currentQuest || !release) return false
+  return favoriteKeySet.value.has(favoriteKey({ release, questId: currentQuest.id, beat: index }))
+}
+
+const shelfCurrentLine = computed(() => {
+  const currentQuest = quest.value
+  const index = shelfAnchorBeat.value
+  if (!currentQuest || index === null || index < 0 || index >= currentQuest.beats.length) {
+    return null
+  }
+  const beat = currentQuest.beats[index]
+  if (!isFavoritableBeat(beat)) return null
+  return {
+    beat: index,
+    excerpt: shelfExcerpt(displayText(beat.text), 64),
+    favorited: isLineFavorited(index),
+  }
+})
+
+function persistFavorites(): void {
+  if (!saveFavorites(favoriteEntries.value)) {
+    reportStorageWriteFailure()
+  }
+}
+
+function makeFavoriteEntry(
+  currentQuest: StoryQuest,
+  currentManifest: StoryManifest,
+  beatIndex: number,
+): FavoriteLine | null {
+  const beat = currentQuest.beats[beatIndex]
+  if (!beat || !isFavoritableBeat(beat)) return null
+  const text = displayText(beat.text).slice(0, MAX_STORED_TEXT)
+  if (!text.trim()) return null
+  return {
+    questId: currentQuest.id,
+    beat: beatIndex,
+    release: currentManifest.release,
+    version: currentManifest.version.slice(0, MAX_STORED_VERSION),
+    questName: (currentQuest.name || '').slice(0, MAX_STORED_NAME),
+    speaker: favoriteSpeakerForBeat(beat),
+    kind: beat.kind,
+    text,
+    createdAt: Date.now(),
+  }
+}
+
+function toggleLineFavorite(beatIndex: number): void {
+  const currentQuest = quest.value
+  const currentManifest = manifest.value
+  if (!currentQuest || !currentManifest || !isFavoritableIndex(beatIndex)) return
+  const key = favoriteKey({
+    release: currentManifest.release,
+    questId: currentQuest.id,
+    beat: beatIndex,
+  })
+  const existing = favoriteEntries.value.find((entry) => favoriteKey(entry) === key)
+  if (existing) {
+    favoriteEntries.value = favoriteEntries.value.filter((entry) => favoriteKey(entry) !== key)
+    persistFavorites()
+    announce(`已取消收藏：第 ${beatIndex + 1} 行`)
+    return
+  }
+  const entry = makeFavoriteEntry(currentQuest, currentManifest, beatIndex)
+  if (!entry) return
+  favoriteEntries.value = [entry, ...favoriteEntries.value].slice(0, MAX_FAVORITES)
+  persistFavorites()
+  announce(`已收藏本行：第 ${beatIndex + 1} 行`)
+}
+
+function toggleShelfCurrentFavorite(): void {
+  let index = shelfAnchorBeat.value
+  if (index === null) {
+    index = computeShelfAnchorBeat()
+    shelfAnchorBeat.value = index
+  }
+  if (index === null) return
+  toggleLineFavorite(index)
+}
+
+function removeFavoriteEntry(target: {
+  questId: number
+  beat: number
+  release: string
+}): void {
+  if (!target) return
+  const key = favoriteKey(target)
+  const before = favoriteEntries.value.length
+  favoriteEntries.value = favoriteEntries.value.filter((entry) => favoriteKey(entry) !== key)
+  if (favoriteEntries.value.length === before) return
+  persistFavorites()
+  announce('已删除收藏')
+}
+
+function clearFavoriteEntries(): void {
+  // Completed-only mode clears only the visible (allowed) entries; hidden
+  // uncompleted favorites stay in local storage until the mode is turned off.
+  favoriteEntries.value = favoriteEntries.value.filter((entry) => !isQuestAllowed(entry.questId))
+  persistFavorites()
+  announce('已清空收藏')
+}
+
+function persistRecentEntries(): void {
+  if (!saveRecent(recentEntries.value)) {
+    reportStorageWriteFailure()
+  }
+}
+
+function recordRecentRead(beat: number | null): void {
+  const currentQuest = quest.value
+  const currentManifest = manifest.value
+  if (!currentQuest || !currentManifest) return
+  if (!isQuestAllowed(currentQuest.id)) return
+  const key = `${currentManifest.release}:${currentQuest.id}`
+  if (recentSuppressedKey === key) return
+  const nextBeat =
+    typeof beat === 'number' && Number.isInteger(beat) && beat >= 0 ? beat : null
+  const entry: RecentRead = {
+    questId: currentQuest.id,
+    beat: nextBeat,
+    release: currentManifest.release,
+    version: currentManifest.version.slice(0, MAX_STORED_VERSION),
+    name: (currentQuest.name || '').slice(0, MAX_STORED_NAME),
+    updatedAt: Date.now(),
+  }
+  const existing = recentEntries.value.find((item) => item.questId === entry.questId)
+  if (
+    existing &&
+    recentEntries.value[0] === existing &&
+    existing.beat === entry.beat &&
+    existing.release === entry.release &&
+    existing.version === entry.version &&
+    existing.name === entry.name
+  ) {
+    return
+  }
+  recentEntries.value = [
+    entry,
+    ...recentEntries.value.filter((item) => item.questId !== entry.questId),
+  ].slice(0, MAX_RECENT)
+  persistRecentEntries()
+}
+
+function removeRecentEntry(target: { questId: number }): void {
+  if (!target || typeof target.questId !== 'number' || !Number.isInteger(target.questId)) return
+  const currentQuest = quest.value
+  const currentManifest = manifest.value
+  if (currentQuest && currentManifest && currentQuest.id === target.questId) {
+    recentSuppressedKey = `${currentManifest.release}:${currentQuest.id}`
+  }
+  const before = recentEntries.value.length
+  recentEntries.value = recentEntries.value.filter((entry) => entry.questId !== target.questId)
+  if (recentEntries.value.length === before) return
+  persistRecentEntries()
+  announce('已从近期阅读中删除')
+}
+
+function clearRecentHistory(): void {
+  const currentQuest = quest.value
+  const currentManifest = manifest.value
+  if (currentQuest && currentManifest) {
+    recentSuppressedKey = `${currentManifest.release}:${currentQuest.id}`
+  }
+  // Keep hidden uncompleted history untouched in completed-only mode.
+  recentEntries.value = recentEntries.value.filter((entry) => !isQuestAllowed(entry.questId))
+  persistRecentEntries()
+  announce('已清空近期阅读历史')
+}
+
+function updateReadingPrefs(next: ReadingPreferences): void {
+  const previous = prefs.value
+  const normalized = normalizePreferences(next)
+  if (
+    previous.fontSize === normalized.fontSize &&
+    previous.lineHeight === normalized.lineHeight &&
+    previous.theme === normalized.theme
+  ) {
+    return
+  }
+  prefs.value = normalized
+  if (!savePreferences(normalized)) {
+    reportStorageWriteFailure()
+  }
+  announce('阅读设置已更新')
+}
+
+function resetReadingPrefs(): void {
+  const next = createDefaultReadingPreferences()
+  prefs.value = next
+  if (!savePreferences(next)) {
+    reportStorageWriteFailure()
+  }
+  announce('已恢复默认阅读设置')
+}
+
+/** 面板「收藏当前行」的锚点：高亮行优先，否则取视口内最近的可收藏行。 */
+function computeShelfAnchorBeat(): number | null {
+  const currentQuest = quest.value
+  const scroller = scrollRef.value
+  if (!currentQuest || !scroller) return null
+  const highlight = highlightIndex.value
+  if (highlight !== null && isFavoritableIndex(highlight)) return highlight
+  const nodes = Array.from(scroller.querySelectorAll<HTMLElement>('[data-beat-index]'))
+  if (nodes.length === 0) return null
+  const scrollerRect = scroller.getBoundingClientRect()
+  const topEdge =
+    scrollerRect.top +
+    (locateBarIsSticky() ? (locatorRef.value?.offsetHeight ?? 0) : 0) +
+    4
+  let start = nodes.findIndex((node) => {
+    const rect = node.getBoundingClientRect()
+    return rect.bottom > topEdge + 2 && rect.top < scrollerRect.bottom
+  })
+  if (start < 0) start = 0
+  const ordered = [...nodes.slice(start), ...nodes.slice(0, start)]
+  for (const node of ordered) {
+    const index = Number(node.getAttribute('data-beat-index'))
+    if (Number.isInteger(index) && isFavoritableIndex(index)) return index
+  }
+  return null
+}
+
+function openShelf(): void {
+  if (shelfOpen.value) return
+  if (isCompact.value && drawerOpen.value) drawerOpen.value = false
+  shelfAnchorBeat.value = computeShelfAnchorBeat()
+  shelfOpen.value = true
+  void nextTick(() => {
+    const panel = typeof document !== 'undefined' ? document.getElementById('sr-shelf') : null
+    panel?.focus({ preventScroll: true })
+  })
+}
+
+function closeShelf(restoreFocus = true): void {
+  if (!shelfOpen.value) return
+  shelfOpen.value = false
+  if (restoreFocus) {
+    void nextTick(() => shelfToggleRef.value?.focus({ preventScroll: true }))
+  }
+}
+
+function jumpToSavedTarget(target: {
+  questId: number
+  beat: number | null
+  release: string
+}): void {
+  if (!target) return
+  const questId = normalizeQuestId(target.questId)
+  if (questId === null) return
+  const beat =
+    typeof target.beat === 'number' && Number.isInteger(target.beat) && target.beat >= 0
+      ? target.beat
+      : null
+  const release = normalizeLinkRelease(target.release)
+  if (!isQuestAllowed(questId)) {
+    shelfOpen.value = false
+    invalidQuestNotice.value = ''
+    closeTranslation()
+    if (isCompact.value && drawerOpen.value) drawerOpen.value = false
+    const blockedTarget: TargetRequest | null =
+      beat !== null
+        ? { questId, targetText: null, hasBeat: true, beat, linkRelease: release }
+        : null
+    showQuestLocked(questId, blockedTarget)
+    return
+  }
+  clearLockedState()
+  shelfOpen.value = false
+  invalidQuestNotice.value = ''
+  closeTranslation()
+  if (beat !== null) {
+    targetSpec.value = {
+      questId,
+      targetText: null,
+      hasBeat: true,
+      beat,
+      linkRelease: release,
+    }
+  } else {
+    targetSpec.value = null
+  }
+  if (isCompact.value && drawerOpen.value) drawerOpen.value = false
+  recentSuppressedKey = null
+  pendingFocusReader = true
+  void openQuest(questId)
+}
+
+/* ==========================================================================
+ * Completed-only mode ("只看已完成"), internal access guard & source choices
+ * ========================================================================== */
+
+function validateQuestChoices(
+  raw: unknown,
+  release: string,
+  questId: number,
+  value: StoryQuest,
+): Record<string, string[]> {
+  if (!isRecord(raw)) return {}
+  if (raw.release !== release || raw.questId !== questId) return {}
+  if (!isRecord(raw.lines)) return {}
+  const lines: Record<string, string[]> = {}
+  for (const [beatKey, rawOptions] of Object.entries(raw.lines)) {
+    if (!/^(0|[1-9]\d*)$/.test(beatKey)) continue
+    const beatIndex = Number(beatKey)
+    if (!Number.isSafeInteger(beatIndex) || beatIndex < 0 || beatIndex >= value.beats.length) continue
+    if (value.beats[beatIndex]?.kind !== 2) continue
+    if (!Array.isArray(rawOptions)) continue
+    const options: string[] = []
+    for (const rawOption of rawOptions) {
+      if (typeof rawOption !== 'string') continue
+      const text = rawOption.trim()
+      if (text) options.push(text)
+    }
+    if (options.length === 0) continue
+    lines[String(beatIndex)] = options
+  }
+  return lines
+}
+
+function choiceOptionsFor(index: number): string[] {
+  return choiceOptions.value[String(index)] ?? []
+}
+
+function cancelChoices(): void {
+  choicesRun += 1
+  choicesAbort?.abort()
+  choicesAbort = null
+}
+
+/** Optional on-demand choices overlay; absent/invalid package silently means no options. */
+function loadChoicesForQuest(value: StoryQuest): void {
+  const currentManifest = manifest.value
+  const currentRelease = currentManifest?.release ?? ''
+  if (!currentManifest || !isQuestAllowed(value.id)) {
+    cancelChoices()
+    choiceOptions.value = {}
+    return
+  }
+  const cacheKey = `${currentRelease}:${value.id}`
+  if (choicesCache.has(cacheKey)) {
+    cancelChoices()
+    choiceOptions.value = { ...(choicesCache.get(cacheKey) ?? {}) }
+    return
+  }
+  const hasChoicesBeat = value.beats.some((beat) => beat.kind === 2 && beat.text.trim().length > 0)
+  if (!hasChoicesBeat) {
+    cancelChoices()
+    choiceOptions.value = {}
+    return
+  }
+  cancelChoices()
+  const run = choicesRun
+  const controller = new AbortController()
+  choicesAbort = controller
+  void (async () => {
+    try {
+      const raw = await fetchJson(
+        assetUrl(`story/choices/${currentRelease}/${value.id}.json`),
+        controller.signal,
+        true,
+      )
+      if (disposed || run !== choicesRun) return
+      if (!manifest.value || manifest.value.release !== currentRelease) return
+      if (!quest.value || quest.value.id !== value.id || !isQuestAllowed(value.id)) return
+      const lines = validateQuestChoices(raw, currentRelease, value.id, value)
+      choicesCache.set(cacheKey, lines)
+      choiceOptions.value = { ...lines }
+    } catch (error) {
+      if (disposed || run !== choicesRun || isAbortError(error)) return
+      // Missing/404/parse/shape/timeout: optional overlay is simply absent.
+      choicesCache.set(cacheKey, {})
+      if (quest.value?.id === value.id && isQuestAllowed(value.id)) choiceOptions.value = {}
+    } finally {
+      if (choicesAbort === controller) choicesAbort = null
+    }
+  })()
+}
+
+function clearLockedState(): void {
+  if (lockedQuestId.value === null) return
+  lockedQuestId.value = null
+  lockedTargetSpec = null
+}
+
+/** Hide any quest content and show the internal locked state (never fetch/render an unallowed id). */
+function showQuestLocked(id: number, target: TargetRequest | null = null): void {
+  questAbort?.abort()
+  questAbort = null
+  questRun += 1
+  if (progressTimer) {
+    window.clearTimeout(progressTimer)
+    progressTimer = 0
+  }
+  cancelChoices()
+  choiceOptions.value = {}
+  lockedQuestId.value = id
+  lockedTargetSpec =
+    target ??
+    (targetSpec.value && targetSpec.value.questId === id ? targetSpec.value : null)
+  currentQuestId.value = null
+  quest.value = null
+  questLoading.value = false
+  questError.value = ''
+  invalidQuestNotice.value = ''
+  targetSpec.value = null
+  expandedRuns.clear()
+  openTranslationBeat.value = null
+  showBackTop.value = false
+  resetLocate()
+  if (scrollRef.value) scrollRef.value.scrollTop = 0
+  pendingFocusReader = false
+  void nextTick(() => {
+    if (disposed || lockedQuestId.value !== id || shelfOpen.value) return
+    const heading = lockedHeadingRef.value
+    if (!heading) return
+    try {
+      heading.focus({ preventScroll: true })
+    } catch {
+      heading.focus()
+    }
+  })
+}
+
+/** Re-evaluate mode/release/completed-id changes for both the locked target and open quest. */
+function enforceProgressAccess(): void {
+  if (disposed) return
+  if (lockedQuestId.value !== null) {
+    const id = lockedQuestId.value
+    if (isQuestAllowed(id)) {
+      const target = lockedTargetSpec
+      lockedQuestId.value = null
+      lockedTargetSpec = null
+      targetSpec.value = target ?? buildTargetRequest(id)
+      recentSuppressedKey = null
+      pendingFocusReader = true
+      void openQuest(id)
+    }
+    return
+  }
+  if (!progress.enabled.value) return
+  const currentId = quest.value?.id ?? currentQuestId.value
+  if (currentId === null) return
+  if (!isQuestAllowed(currentId)) {
+    const target =
+      targetSpec.value && targetSpec.value.questId === currentId ? targetSpec.value : null
+    showQuestLocked(currentId, target)
+  }
+}
+
+function toggleProgressMode(): void {
+  progress.setEnabled(!progress.enabled.value)
+  announce(progress.enabled.value ? '已开启只看已完成模式' : '已退出只看已完成模式')
+}
+
+function exitProgressMode(): void {
+  if (!progress.enabled.value) return
+  progress.setEnabled(false)
+  announce('已退出只看已完成模式')
+}
+
+function toggleCurrentCompletion(): void {
+  const current = quest.value
+  if (!current || !progressBound.value) return
+  const wasCompleted = progress.completed(current.id)
+  progress.toggleQuest(current.id)
+  announce(wasCompleted ? '已撤销当前任务的完成标记' : '已标记当前任务为已完成')
+}
+
+function markLockedComplete(): void {
+  const id = lockedQuestId.value
+  if (id === null || !progressBound.value) return
+  const wasCompleted = progress.completed(id)
+  progress.toggleQuest(id)
+  if (!wasCompleted) announce('已标记当前任务为已完成')
 }
 
 /* ==========================================================================
@@ -1582,6 +2314,10 @@ function focusReaderHeading(): void {
 }
 
 function getFocusScope(): HTMLElement | null {
+  if (shelfOpen.value) {
+    const panel = typeof document !== 'undefined' ? document.getElementById('sr-shelf') : null
+    if (panel) return panel
+  }
   if (isCompact.value && drawerOpen.value && sidebarRef.value) return sidebarRef.value
   return overlayRef.value
 }
@@ -1605,6 +2341,11 @@ function onWindowKeydown(event: KeyboardEvent): void {
     event.preventDefault()
     event.stopPropagation()
     if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation()
+    if (shelfOpen.value) {
+      const consumed = shelfRef.value?.dismissTopLayer?.() === true
+      if (!consumed) closeShelf(true)
+      return
+    }
     if (isCompact.value && drawerOpen.value) {
       closeDrawer(true)
       return
@@ -1652,6 +2393,7 @@ function requestClose(): void {
 
 function openDrawer(): void {
   if (!isCompact.value) return
+  if (shelfOpen.value) shelfOpen.value = false
   drawerOpen.value = true
   void nextTick(() => {
     if (!drawerOpen.value) return
@@ -1703,6 +2445,11 @@ function onSelectQuest(item: CatalogQuest): void {
 }
 
 function goToQuest(id: number, options: { focusReader?: boolean } = {}): void {
+  if (!isQuestAllowed(id)) {
+    showQuestLocked(id, null)
+    return
+  }
+  clearLockedState()
   const same = currentQuestId.value === id
   if (same && quest.value?.id === id && !questLoading.value && !questError.value) {
     if (isCompact.value && drawerOpen.value) {
@@ -1725,7 +2472,7 @@ function goToQuest(id: number, options: { focusReader?: boolean } = {}): void {
 
 function goRelative(delta: number): void {
   const entry = delta < 0 ? prevEntry.value : nextEntry.value
-  if (!entry) return
+  if (!entry || !isQuestAllowed(entry.id)) return
   goToQuest(entry.id, { focusReader: true })
 }
 
@@ -1743,6 +2490,12 @@ function closeTranslation(): void {
 function continueReading(): void {
   const saved = savedProgress.value
   if (!saved || !manifest.value) return
+  if (
+    progress.enabled.value &&
+    (!isQuestAllowed(saved.questId) || saved.release !== manifest.value.release)
+  ) {
+    return
+  }
   invalidQuestNotice.value = ''
   targetSpec.value = {
     questId: saved.questId,
@@ -1884,6 +2637,16 @@ watch(
   },
 )
 
+// Completed-only mode, release binding or completed ids changed: hide an
+// unallowed quest synchronously and unlock/reopen when it becomes allowed.
+watch(
+  () => [progress.enabled.value, progress.release.value, progress.ids.value] as const,
+  () => {
+    enforceProgressAccess()
+  },
+  { flush: 'sync' },
+)
+
 watch([currentQuestId, currentChapter], () => {
   ensureCurrentChapterExpanded()
   void nextTick(() => scrollActiveIntoView())
@@ -1973,6 +2736,7 @@ onBeforeUnmount(() => {
   manifestAbort = null
   catalogAbort = null
   questAbort = null
+  cancelChoices()
   if (keydownAttached && typeof window !== 'undefined') {
     window.removeEventListener('keydown', onWindowKeydown, true)
     keydownAttached = false
@@ -2020,10 +2784,18 @@ onBeforeUnmount(() => {
     <div
       ref="overlayRef"
       class="sr-root"
+      :class="rootThemeClasses"
       role="dialog"
       aria-modal="true"
       :aria-label="dialogLabel"
       lang="zh-CN"
+      data-testid="reader-root"
+      :data-theme="prefs.theme"
+      :data-font-size="prefs.fontSize"
+      :data-line-height="prefs.lineHeight"
+      :data-progress-enabled="progressEnabled ? 'true' : 'false'"
+      :data-progress-bound="progressBound ? 'true' : 'false'"
+      :data-release="releaseLabel"
       tabindex="-1"
     >
       <!-- Self-contained icon sprite (no external assets). -->
@@ -2092,6 +2864,14 @@ onBeforeUnmount(() => {
           <path d="M4 6h8M8 4v2M6.2 6c0 3-1.3 5.2-3.2 6.6M5.5 9.2c1.1 1.6 2.7 2.8 4.5 3.4" />
           <path d="M12.8 19.5l3.4-8.5 3.4 8.5M14 16.8h4.4" />
         </symbol>
+        <symbol id="sr-i-bookmark" viewBox="0 0 24 24">
+          <path d="M7 4.5h10a1.5 1.5 0 011.5 1.5v14.2L12 16.9 5.5 20.2V6A1.5 1.5 0 017 4.5z" />
+        </symbol>
+        <symbol id="sr-i-lock" viewBox="0 0 24 24">
+          <rect x="5" y="10" width="14" height="10" rx="2.5" />
+          <path d="M8 10V7.5a4 4 0 018 0V10" />
+          <path d="M12 14v2.5" />
+        </symbol>
       </svg>
 
       <!-- Top bar -->
@@ -2123,6 +2903,22 @@ onBeforeUnmount(() => {
             <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-spark" /></svg>
             <span class="sr-ver-full">剧情版本 {{ versionLabel }}</span>
           </span>
+          <button
+            ref="shelfToggleRef"
+            type="button"
+            class="sr-top-btn sr-shelf-btn"
+            :class="{ 'is-open': shelfOpen }"
+            :aria-expanded="shelfOpen"
+            aria-controls="sr-shelf"
+            aria-haspopup="dialog"
+            aria-label="书签与阅读设置"
+            title="书签与阅读设置"
+            data-testid="shelf-toggle"
+            @click="openShelf"
+          >
+            <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-bookmark" /></svg>
+            <span class="sr-shelf-text">书签与设置</span>
+          </button>
           <button
             type="button"
             class="sr-top-btn sr-share-btn"
@@ -2180,6 +2976,21 @@ onBeforeUnmount(() => {
                 <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-close" /></svg>
               </button>
             </div>
+            <div class="sr-progress-row">
+              <button
+                type="button"
+                class="sr-progress-toggle"
+                :class="{ 'is-on': progressEnabled }"
+                :aria-pressed="progressEnabled"
+                data-testid="reader-progress-toggle"
+                :title="progressEnabled ? '当前只显示已完成任务；点击退出只看已完成模式' : '只看已完成：仅显示已标记完成的任务'"
+                @click="toggleProgressMode"
+              >
+                <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-check" /></svg>
+                <span>只看已完成</span>
+                <span class="sr-progress-state">{{ progressEnabled ? '已开启' : '未开启' }}</span>
+              </button>
+            </div>
             <div class="sr-search">
               <span class="sr-search-icon" aria-hidden="true">
                 <svg class="sr-icon"><use href="#sr-i-search" /></svg>
@@ -2207,9 +3018,10 @@ onBeforeUnmount(() => {
                 <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-close" /></svg>
               </button>
             </div>
-            <div class="sr-dir-meta">
+            <div class="sr-dir-meta" data-testid="dir-meta">
               <template v-if="catalog">
                 <template v-if="isFiltering">匹配 {{ filteredQuestTotal }} 个任务 · {{ filteredChapters.length }} 章</template>
+                <template v-else-if="progressEnabled">只看已完成 · {{ visibleCatalogStats.quests }} 个任务 · {{ visibleCatalogStats.chapters }} 章</template>
                 <template v-else>{{ catalogStats.chapters }} 个章节 · {{ catalogStats.quests }} 个任务</template>
               </template>
               <template v-else-if="manifestLoading || catalogLoading">正在载入剧情目录…</template>
@@ -2242,12 +3054,34 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- empty -->
-            <div v-else-if="filteredChapters.length === 0" class="sr-dir-empty">
-              <svg class="sr-icon sr-dir-empty-icon" aria-hidden="true"><use href="#sr-i-search" /></svg>
-              <p>{{ isFiltering ? '没有找到匹配的章节或任务' : '剧情目录为空' }}</p>
-              <button v-if="isFiltering" type="button" class="sr-btn sr-btn--small sr-btn--ghost" @click="clearFilter">
-                清除筛选
-              </button>
+            <div v-else-if="filteredChapters.length === 0" class="sr-dir-empty" data-testid="dir-empty">
+              <svg class="sr-icon sr-dir-empty-icon" aria-hidden="true">
+                <use :href="progressEnabled && !isFiltering ? '#sr-i-check' : '#sr-i-search'" />
+              </svg>
+              <template v-if="progressEnabled && !isFiltering">
+                <p data-testid="dir-progress-empty">只看已完成模式下暂无可显示的任务</p>
+                <p class="sr-dir-empty-hint">标记为已完成的任务会出现在这里；未完成任务不会显示。</p>
+                <button
+                  type="button"
+                  class="sr-btn sr-btn--small sr-btn--ghost"
+                  data-testid="dir-progress-exit"
+                  @click="exitProgressMode"
+                >
+                  退出只看已完成模式
+                </button>
+              </template>
+              <template v-else-if="progressEnabled && isFiltering">
+                <p>没有找到匹配的已完成任务</p>
+                <button type="button" class="sr-btn sr-btn--small sr-btn--ghost" @click="clearFilter">
+                  清除筛选
+                </button>
+              </template>
+              <template v-else>
+                <p>{{ isFiltering ? '没有找到匹配的章节或任务' : '剧情目录为空' }}</p>
+                <button v-if="isFiltering" type="button" class="sr-btn sr-btn--small sr-btn--ghost" @click="clearFilter">
+                  清除筛选
+                </button>
+              </template>
             </div>
 
             <!-- chapters -->
@@ -2405,6 +3239,60 @@ onBeforeUnmount(() => {
               <p class="sr-state-hint">你可以稍后重试，或按 <kbd>Esc</kbd> 返回搜索。</p>
             </div>
 
+            <!-- Completed-only mode: internal lock (unallowed / unbound / stale target) -->
+            <div
+              v-else-if="lockedQuestId !== null"
+              class="sr-state sr-state--progress-locked"
+              role="alert"
+              data-testid="reader-progress-locked"
+            >
+              <span class="sr-state-icon" aria-hidden="true">
+                <svg class="sr-icon"><use href="#sr-i-lock" /></svg>
+              </span>
+              <h2
+                id="sr-progress-locked-title"
+                ref="lockedHeadingRef"
+                class="sr-state-title"
+                tabindex="-1"
+                data-testid="reader-progress-locked-title"
+              >
+                该任务尚未标记为已完成
+              </h2>
+              <p class="sr-state-msg">
+                只看已完成模式已开启；未完成任务的标题、对白与进度不会显示。你可以把该任务标记为已完成并阅读，或退出只看已完成模式。
+              </p>
+              <div class="sr-state-actions">
+                <button
+                  type="button"
+                  class="sr-btn sr-btn--primary"
+                  data-testid="reader-progress-mark-complete"
+                  :disabled="!progressBound"
+                  :title="progressBound ? '把该任务标记为已完成并打开正文' : '剧情目录就绪后可标记完成'"
+                  @click="markLockedComplete"
+                >
+                  <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-todo" /></svg>
+                  <span>标记为已完成并阅读</span>
+                </button>
+                <button
+                  type="button"
+                  class="sr-btn sr-btn--ghost"
+                  data-testid="reader-progress-exit"
+                  @click="exitProgressMode"
+                >
+                  <span>退出只看已完成模式</span>
+                </button>
+                <button
+                  type="button"
+                  class="sr-btn sr-btn--ghost"
+                  data-testid="reader-progress-close"
+                  @click="requestClose"
+                >
+                  <span>关闭阅读</span>
+                </button>
+              </div>
+              <p class="sr-state-hint">未完成任务的正文、标题与进度不会加载；退出模式或标记完成后才会读取。</p>
+            </div>
+
             <!-- Quest selected -->
             <template v-else-if="currentQuestId !== null">
               <template v-if="quest">
@@ -2424,6 +3312,21 @@ onBeforeUnmount(() => {
                       <span class="sr-meta-item">任务 #{{ quest.id }}</span>
                       <span class="sr-meta-item"><span class="sr-meta-sep" aria-hidden="true">·</span>{{ quest.beats.length }} 行文本</span>
                       <span class="sr-meta-item sr-meta-version" :title="versionTitle"><span class="sr-meta-sep" aria-hidden="true">·</span>剧情版本 {{ versionLabel }}</span>
+                      <button
+                        type="button"
+                        class="sr-complete-btn"
+                        :class="{ 'is-done': currentCompleted }"
+                        :aria-pressed="currentCompleted"
+                        :disabled="!progressBound"
+                        data-testid="reader-complete-toggle"
+                        :title="progressBound ? (currentCompleted ? '撤销当前任务的已完成标记' : '把当前任务标记为已完成') : '剧情目录就绪后可标记完成'"
+                        @click="toggleCurrentCompletion"
+                      >
+                        <svg class="sr-icon" aria-hidden="true">
+                          <use :href="currentCompleted ? '#sr-i-check' : '#sr-i-todo'" />
+                        </svg>
+                        <span>{{ currentCompleted ? '已完成 · 点击撤销' : '标记为已完成' }}</span>
+                      </button>
                     </div>
                     <div class="sr-ornament" aria-hidden="true">
                       <span class="sr-ornament-line"></span>
@@ -2510,6 +3413,19 @@ onBeforeUnmount(() => {
                               >
                                 <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-translate" /></svg>
                                 <span>对照</span>
+                              </button>
+                              <button
+                                v-if="isFavoritableIndex(line.index)"
+                                type="button"
+                                class="sr-bookmark-btn"
+                                :class="{ 'is-active': isLineFavorited(line.index) }"
+                                :aria-pressed="isLineFavorited(line.index)"
+                                aria-label="收藏本行"
+                                :title="isLineFavorited(line.index) ? '取消收藏本行' : '收藏本行'"
+                                data-testid="line-bookmark"
+                                @click="toggleLineFavorite(line.index)"
+                              >
+                                <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-bookmark" /></svg>
                               </button>
                             </div>
                             <p class="sr-text" v-text="line.text"></p>
@@ -2600,12 +3516,25 @@ onBeforeUnmount(() => {
                               aria-label="译文对照"
                               :title="openTranslationBeat === block.index ? '收起本行译文对照' : '查看本行日英译文对照'"
                               @click="toggleTranslation(block.index)"
-                            >
-                              <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-translate" /></svg>
-                              <span>对照</span>
-                            </button>
-                          </div>
-                          <p class="sr-text" v-text="block.text"></p>
+                              >
+                                <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-translate" /></svg>
+                                <span>对照</span>
+                              </button>
+                              <button
+                                v-if="isFavoritableIndex(block.index)"
+                                type="button"
+                                class="sr-bookmark-btn"
+                                :class="{ 'is-active': isLineFavorited(block.index) }"
+                                :aria-pressed="isLineFavorited(block.index)"
+                                aria-label="收藏本行"
+                                :title="isLineFavorited(block.index) ? '取消收藏本行' : '收藏本行'"
+                                data-testid="line-bookmark"
+                                @click="toggleLineFavorite(block.index)"
+                              >
+                                <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-bookmark" /></svg>
+                              </button>
+                            </div>
+                            <p class="sr-text" v-text="block.text"></p>
                           <div
                             v-if="openTranslationBeat === block.index"
                             :id="'sr-trans-' + block.index"
@@ -2651,6 +3580,19 @@ onBeforeUnmount(() => {
                           >
                             <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-translate" /></svg>
                             <span>对照</span>
+                          </button>
+                          <button
+                            v-if="block.translatable"
+                            type="button"
+                            class="sr-bookmark-btn sr-bookmark-btn--card"
+                            :class="{ 'is-active': isLineFavorited(block.index) }"
+                            :aria-pressed="isLineFavorited(block.index)"
+                            aria-label="收藏本行"
+                            :title="isLineFavorited(block.index) ? '取消收藏本行' : '收藏本行'"
+                            data-testid="line-bookmark"
+                            @click="toggleLineFavorite(block.index)"
+                          >
+                            <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-bookmark" /></svg>
                           </button>
                         </div>
                         <p class="sr-text" v-text="block.text"></p>
@@ -2699,6 +3641,19 @@ onBeforeUnmount(() => {
                             <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-translate" /></svg>
                             <span>对照</span>
                           </button>
+                          <button
+                            v-if="block.translatable"
+                            type="button"
+                            class="sr-bookmark-btn sr-bookmark-btn--card"
+                            :class="{ 'is-active': isLineFavorited(block.index) }"
+                            :aria-pressed="isLineFavorited(block.index)"
+                            aria-label="收藏本行"
+                            :title="isLineFavorited(block.index) ? '取消收藏本行' : '收藏本行'"
+                            data-testid="line-bookmark"
+                            @click="toggleLineFavorite(block.index)"
+                          >
+                            <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-bookmark" /></svg>
+                          </button>
                         </div>
                         <p class="sr-text" v-text="block.text"></p>
                         <div
@@ -2746,8 +3701,39 @@ onBeforeUnmount(() => {
                             <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-translate" /></svg>
                             <span>对照</span>
                           </button>
+                          <button
+                            v-if="block.translatable"
+                            type="button"
+                            class="sr-bookmark-btn sr-bookmark-btn--card"
+                            :class="{ 'is-active': isLineFavorited(block.index) }"
+                            :aria-pressed="isLineFavorited(block.index)"
+                            aria-label="收藏本行"
+                            :title="isLineFavorited(block.index) ? '取消收藏本行' : '收藏本行'"
+                            data-testid="line-bookmark"
+                            @click="toggleLineFavorite(block.index)"
+                          >
+                            <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-bookmark" /></svg>
+                          </button>
                         </div>
                         <p class="sr-text" v-text="block.text"></p>
+                        <div
+                          v-if="choiceOptionsFor(block.index).length > 0"
+                          class="sr-choices"
+                          data-testid="choice-options"
+                          :data-beat="block.index"
+                        >
+                          <ol class="sr-choice-list" aria-label="原始选项">
+                            <li
+                              v-for="(option, optionIndex) in choiceOptionsFor(block.index)"
+                              :key="optionIndex"
+                              class="sr-choice-option"
+                              data-testid="choice-option"
+                            >{{ option }}</li>
+                          </ol>
+                          <p class="sr-choice-note" data-testid="choice-options-note">
+                            选项来自原始文本，仅列出明确选项；条件与分支未还原，不影响正文阅读。
+                          </p>
+                        </div>
                         <div
                           v-if="openTranslationBeat === block.index"
                           :id="'sr-trans-' + block.index"
@@ -2885,7 +3871,7 @@ onBeforeUnmount(() => {
               <p class="sr-eyebrow">FFXIV STORY ARCHIVE</p>
               <h2 class="sr-welcome-title">择一段故事，静心阅读</h2>
               <p v-if="invalidQuestNotice" class="sr-welcome-notice" role="alert">{{ invalidQuestNotice }}</p>
-              <button v-if="savedProgress" type="button" class="sr-continue-card" @click="continueReading">
+              <button v-if="showContinueCard && savedProgress" type="button" class="sr-continue-card" @click="continueReading">
                 <span class="sr-continue-icon" aria-hidden="true">
                   <svg class="sr-icon"><use href="#sr-i-book" /></svg>
                 </span>
@@ -2907,14 +3893,32 @@ onBeforeUnmount(() => {
                     <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-refresh" /></svg>
                     <span>重试目录</span>
                   </button>
+                  <button
+                    v-if="progressEnabled"
+                    type="button"
+                    class="sr-btn sr-btn--ghost"
+                    data-testid="welcome-progress-exit"
+                    @click="exitProgressMode"
+                  >
+                    <span>退出只看已完成模式</span>
+                  </button>
                 </div>
               </template>
               <template v-else>
-                <p class="sr-welcome-text">
+                <p class="sr-welcome-text" data-testid="welcome-progress-text">
                   <template v-if="catalog && !catalogLoading">
-                    共收录 {{ catalogStats.chapters }} 个章节、{{ catalogStats.quests }} 个任务。{{
-                      isCompact ? '打开目录，选择想读的章节与任务。' : '从左侧目录选择章节与任务，开始阅读。'
-                    }}
+                    <template v-if="progressEnabled">
+                      只看已完成模式下可见 {{ visibleCatalogStats.chapters }} 个章节、{{ visibleCatalogStats.quests }} 个任务。{{
+                        visibleCatalogStats.quests === 0
+                          ? '未完成任务不会显示；可在首页标记完成，或退出该模式。'
+                          : (isCompact ? '打开目录，选择已完成的任务。' : '从左侧目录选择已完成的任务，开始阅读。')
+                      }}
+                    </template>
+                    <template v-else>
+                      共收录 {{ catalogStats.chapters }} 个章节、{{ catalogStats.quests }} 个任务。{{
+                        isCompact ? '打开目录，选择想读的章节与任务。' : '从左侧目录选择章节与任务，开始阅读。'
+                      }}
+                    </template>
                   </template>
                   <template v-else>正在整理剧情目录…</template>
                 </p>
@@ -2939,6 +3943,15 @@ onBeforeUnmount(() => {
                     <svg class="sr-icon" aria-hidden="true"><use href="#sr-i-search" /></svg>
                     <span>浏览目录</span>
                   </button>
+                  <button
+                    v-if="progressEnabled"
+                    type="button"
+                    class="sr-btn sr-btn--ghost"
+                    data-testid="welcome-progress-exit"
+                    @click="exitProgressMode"
+                  >
+                    <span>退出只看已完成模式</span>
+                  </button>
                 </div>
               </template>
               <p class="sr-welcome-hint"><span>剧情数据版本 {{ versionLabel }}</span><span class="sr-welcome-tail"><span class="sr-foot-sep" aria-hidden="true">·</span>按 <kbd>Esc</kbd> 返回搜索</span></p>
@@ -2957,6 +3970,32 @@ onBeforeUnmount(() => {
           </button>
         </main>
       </div>
+
+      <ReadingShelf
+        v-if="shelfOpen"
+        ref="shelfRef"
+        :favorites="visibleFavorites"
+        :recent="visibleRecent"
+        :prefs="prefs"
+        :current-release="releaseLabel"
+        :current-version="versionLabel"
+        :current-line="shelfCurrentLine"
+        :storage-notice="storageNotice"
+        :clear-limited="progressEnabled"
+        :hidden-favorites-count="hiddenFavoritesCount"
+        :hidden-recent-count="hiddenRecentCount"
+        @close="closeShelf"
+        @jump="jumpToSavedTarget"
+        @remove-favorite="removeFavoriteEntry"
+        @remove-recent="removeRecentEntry"
+        @clear-favorites="clearFavoriteEntries"
+        @clear-recent="clearRecentHistory"
+        @update-prefs="updateReadingPrefs"
+        @reset-prefs="resetReadingPrefs"
+        @toggle-current-favorite="toggleShelfCurrentFavorite"
+        @dismiss-notice="storageNotice = ''"
+        @announce="announce"
+      />
 
       <!-- Mobile directory backdrop -->
       <div v-if="isCompact && drawerOpen" class="sr-backdrop" aria-hidden="true" @click="closeDrawer(true)"></div>
@@ -3006,6 +4045,19 @@ onBeforeUnmount(() => {
   --sr-line: rgba(226, 193, 127, 0.16);
   --sr-line-soft: rgba(233, 227, 215, 0.08);
   --sr-line-blue: rgba(168, 199, 255, 0.18);
+  --sr-body-size: 17px;
+  --sr-body-leading: 1.95;
+  --sr-shelf-bg: linear-gradient(165deg, rgba(18, 27, 43, 0.985), rgba(10, 16, 27, 0.985));
+  --sr-shelf-surface: rgba(233, 227, 215, 0.045);
+  --sr-shelf-surface-hover: rgba(233, 227, 215, 0.085);
+  --sr-shelf-input-bg: rgba(8, 13, 22, 0.55);
+  --sr-shelf-active-bg: rgba(226, 193, 127, 0.16);
+  --sr-shelf-active-border: rgba(226, 193, 127, 0.45);
+  --sr-shelf-danger-bg: rgba(240, 180, 168, 0.09);
+  --sr-shelf-danger-border: rgba(240, 180, 168, 0.36);
+  --sr-shelf-danger-ink: #f0b4a8;
+  --sr-shelf-scrim: rgba(4, 7, 12, 0.62);
+  --sr-shelf-shadow: 0 26px 70px rgba(0, 0, 0, 0.56);
   --sr-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", "Times New Roman", serif;
   --sr-sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "微软雅黑", system-ui, -apple-system, sans-serif;
   --sr-topbar-h: 64px;
@@ -3031,6 +4083,34 @@ onBeforeUnmount(() => {
   -moz-osx-font-smoothing: grayscale;
   isolation: isolate;
   animation: sr-root-in 0.24s ease-out both;
+}
+
+.sr-root.font-sm {
+  --sr-body-size: 16px;
+}
+
+.sr-root.font-md {
+  --sr-body-size: 17px;
+}
+
+.sr-root.font-lg {
+  --sr-body-size: 19px;
+}
+
+.sr-root.font-xl {
+  --sr-body-size: 21px;
+}
+
+.sr-root.lh-compact {
+  --sr-body-leading: 1.72;
+}
+
+.sr-root.lh-normal {
+  --sr-body-leading: 1.95;
+}
+
+.sr-root.lh-relaxed {
+  --sr-body-leading: 2.2;
 }
 
 .sr-root *,
@@ -3285,6 +4365,28 @@ onBeforeUnmount(() => {
   border-color: rgba(240, 180, 168, 0.5);
   background: rgba(240, 180, 168, 0.12);
   color: #f6c9c0;
+}
+
+.sr-shelf-btn {
+  border-color: var(--sr-line-soft);
+  background: rgba(233, 227, 215, 0.03);
+  color: var(--sr-ink-soft);
+}
+
+.sr-shelf-btn .sr-icon {
+  color: var(--sr-gold);
+}
+
+.sr-shelf-btn:hover:not(:disabled) {
+  border-color: rgba(226, 193, 127, 0.42);
+  background: rgba(226, 193, 127, 0.1);
+  color: var(--sr-gold-strong);
+}
+
+.sr-shelf-btn.is-open {
+  border-color: rgba(226, 193, 127, 0.48);
+  background: rgba(226, 193, 127, 0.13);
+  color: var(--sr-gold-strong);
 }
 
 .sr-close-btn {
@@ -4092,6 +5194,77 @@ onBeforeUnmount(() => {
   color: var(--sr-gold-strong);
 }
 
+.sr-bookmark-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid rgba(233, 227, 215, 0.13);
+  border-radius: 50%;
+  background: rgba(233, 227, 215, 0.03);
+  color: var(--sr-faint);
+  font-size: 13px;
+  line-height: 1;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.sr-bookmark-btn .sr-icon {
+  width: 1.05em;
+  height: 1.05em;
+}
+
+.sr-bookmark-btn:hover {
+  border-color: rgba(226, 193, 127, 0.42);
+  background: rgba(226, 193, 127, 0.1);
+  color: var(--sr-gold-strong);
+}
+
+.sr-bookmark-btn.is-active {
+  border-color: rgba(226, 193, 127, 0.5);
+  background: rgba(226, 193, 127, 0.15);
+  color: var(--sr-gold-strong);
+}
+
+.sr-bookmark-btn.is-active .sr-icon {
+  fill: currentColor;
+}
+
+.sr-cut-line .sr-bookmark-btn {
+  border-color: rgba(168, 199, 255, 0.18);
+  background: rgba(168, 199, 255, 0.05);
+  color: #b9cff0;
+}
+
+.sr-cut-line .sr-bookmark-btn:hover,
+.sr-cut-line .sr-bookmark-btn.is-active {
+  border-color: rgba(168, 199, 255, 0.48);
+  background: rgba(168, 199, 255, 0.12);
+  color: var(--sr-blue-soft);
+}
+
+.sr-bookmark-btn--card {
+  width: 28px;
+  height: 28px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--sr-faint);
+  font-size: 12.5px;
+}
+
+.sr-bookmark-btn--card:hover {
+  border-color: rgba(226, 193, 127, 0.35);
+  background: rgba(226, 193, 127, 0.08);
+  color: var(--sr-gold-strong);
+}
+
+.sr-bookmark-btn--card.is-active {
+  border-color: rgba(226, 193, 127, 0.42);
+  background: rgba(226, 193, 127, 0.11);
+  color: var(--sr-gold-strong);
+}
+
 .sr-translation-panel {
   margin-top: 11px;
 }
@@ -4321,9 +5494,9 @@ onBeforeUnmount(() => {
 .sr-text {
   color: var(--sr-ink);
   font-family: var(--sr-serif);
-  font-size: 17px;
+  font-size: var(--sr-body-size);
   letter-spacing: 0.012em;
-  line-height: 1.95;
+  line-height: var(--sr-body-leading);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   word-break: break-word;
@@ -4369,8 +5542,8 @@ onBeforeUnmount(() => {
 }
 
 .sr-card .sr-text {
-  font-size: 15.5px;
-  line-height: 1.9;
+  font-size: var(--sr-body-size);
+  line-height: var(--sr-body-leading);
 }
 
 .sr-journal {
@@ -4413,7 +5586,7 @@ onBeforeUnmount(() => {
 
 .sr-choice .sr-text {
   color: #f4ead6;
-  font-size: 16.5px;
+  font-size: var(--sr-body-size);
   font-weight: 500;
 }
 
@@ -4430,9 +5603,9 @@ onBeforeUnmount(() => {
 .sr-cg-title {
   color: #e7edfa;
   font-family: var(--sr-serif);
-  font-size: 16.5px;
+  font-size: var(--sr-body-size);
   letter-spacing: 0.025em;
-  line-height: 1.8;
+  line-height: var(--sr-body-leading);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -4549,8 +5722,8 @@ onBeforeUnmount(() => {
 
 .sr-cut-line .sr-text {
   color: #e9eef8;
-  font-size: 16.5px;
-  line-height: 1.9;
+  font-size: var(--sr-body-size);
+  line-height: var(--sr-body-leading);
 }
 
 /* ---- quest boundary (start / end) ---- */
@@ -5251,6 +6424,11 @@ onBeforeUnmount(() => {
     --sr-topbar-h: 58px;
   }
 
+  /* Compact top bar: the full version is shown in task metadata; keep room for the extra shelf button. */
+  .sr-version-pill {
+    display: none;
+  }
+
   .sr-topbar {
     gap: 8px;
     padding: 0 12px;
@@ -5359,6 +6537,31 @@ onBeforeUnmount(() => {
     --sr-topbar-h: 58px;
   }
 
+  .sr-root.font-sm,
+  .sr-root.font-md {
+    --sr-body-size: 16px;
+  }
+
+  .sr-root.font-lg {
+    --sr-body-size: 18px;
+  }
+
+  .sr-root.font-xl {
+    --sr-body-size: 20px;
+  }
+
+  .sr-root.lh-compact {
+    --sr-body-leading: 1.7;
+  }
+
+  .sr-root.lh-normal {
+    --sr-body-leading: 1.9;
+  }
+
+  .sr-root.lh-relaxed {
+    --sr-body-leading: 2.15;
+  }
+
   .sr-topbar {
     padding: 0 10px;
     gap: 6px;
@@ -5400,6 +6603,7 @@ onBeforeUnmount(() => {
     font-size: 12.5px;
   }
 
+  .sr-shelf-btn,
   .sr-share-btn,
   .sr-close-btn {
     width: 44px;
@@ -5407,6 +6611,7 @@ onBeforeUnmount(() => {
     justify-content: center;
   }
 
+  .sr-shelf-text,
   .sr-share-text,
   .sr-close-text {
     position: absolute;
@@ -5492,13 +6697,24 @@ onBeforeUnmount(() => {
     font-size: 11px;
   }
 
+  .sr-bookmark-btn {
+    width: 40px;
+    height: 40px;
+    font-size: 16px;
+  }
+
+  .sr-bookmark-btn--card {
+    border-color: rgba(233, 227, 215, 0.13);
+    background: rgba(233, 227, 215, 0.03);
+  }
+
   .sr-translation-panel {
     margin-top: 9px;
   }
 
   .sr-text {
-    font-size: 16px;
-    line-height: 1.9;
+    font-size: var(--sr-body-size);
+    line-height: var(--sr-body-leading);
   }
 
   .sr-dialogue.is-narration {
@@ -5516,13 +6732,14 @@ onBeforeUnmount(() => {
   }
 
   .sr-card .sr-text {
-    font-size: 16px;
-    line-height: 1.85;
+    font-size: var(--sr-body-size);
+    line-height: var(--sr-body-leading);
   }
 
   .sr-choice .sr-text,
   .sr-cg-title {
-    font-size: 16px;
+    font-size: var(--sr-body-size);
+    line-height: var(--sr-body-leading);
   }
 
   .sr-cutscene {
@@ -5548,8 +6765,8 @@ onBeforeUnmount(() => {
   }
 
   .sr-cut-line .sr-text {
-    font-size: 16px;
-    line-height: 1.85;
+    font-size: var(--sr-body-size);
+    line-height: var(--sr-body-leading);
   }
 
   .sr-boundary {
@@ -5786,5 +7003,1210 @@ onBeforeUnmount(() => {
   .sr-toast-leave-active {
     transition: none !important;
   }
+}
+
+/* ==========================================================================
+ * Reading themes: ink (default dark) / paper (warm light) / sage (soft green)
+ * ========================================================================== */
+
+.sr-root.theme-paper {
+  --sr-ink: #2f2a22;
+  --sr-ink-strong: #241d14;
+  --sr-ink-soft: #4f4639;
+  --sr-muted: #6d6353;
+  --sr-faint: #8a7d68;
+  --sr-gold: #8a6424;
+  --sr-gold-strong: #6f4d16;
+  --sr-gold-dim: #a07c42;
+  --sr-blue: #355b82;
+  --sr-blue-soft: #274866;
+  --sr-mint: #356b4f;
+  --sr-amber: #8a5a12;
+  --sr-rose: #9a4034;
+  --sr-line: rgba(138, 100, 36, 0.25);
+  --sr-line-soft: rgba(64, 50, 28, 0.12);
+  --sr-line-blue: rgba(53, 91, 130, 0.22);
+  --sr-paper: #f4eddd;
+  --sr-paper-deep: #eae0ca;
+  --sr-paper-soft: #fcf8ef;
+  --sr-paper-glow-a: rgba(190, 150, 80, 0.22);
+  --sr-paper-glow-b: rgba(150, 130, 90, 0.16);
+  --sr-shelf-bg: linear-gradient(165deg, #fdf9f0, #f4ebd9);
+  --sr-shelf-surface: rgba(90, 68, 32, 0.055);
+  --sr-shelf-surface-hover: rgba(90, 68, 32, 0.1);
+  --sr-shelf-input-bg: #fffdf8;
+  --sr-shelf-active-bg: rgba(138, 100, 36, 0.14);
+  --sr-shelf-active-border: rgba(138, 100, 36, 0.42);
+  --sr-shelf-danger-bg: rgba(154, 64, 52, 0.08);
+  --sr-shelf-danger-border: rgba(154, 64, 52, 0.34);
+  --sr-shelf-danger-ink: #9a4034;
+  --sr-shelf-scrim: rgba(48, 37, 22, 0.42);
+  --sr-shelf-shadow: 0 24px 60px rgba(75, 55, 25, 0.24);
+}
+
+.sr-root.theme-sage {
+  --sr-ink: #243128;
+  --sr-ink-strong: #18241c;
+  --sr-ink-soft: #435347;
+  --sr-muted: #5d6d60;
+  --sr-faint: #78887b;
+  --sr-gold: #6e6427;
+  --sr-gold-strong: #564c17;
+  --sr-gold-dim: #8a7f46;
+  --sr-blue: #355f6e;
+  --sr-blue-soft: #274b58;
+  --sr-mint: #2f6b52;
+  --sr-amber: #79571c;
+  --sr-rose: #99483e;
+  --sr-line: rgba(110, 100, 52, 0.26);
+  --sr-line-soft: rgba(35, 52, 40, 0.13);
+  --sr-line-blue: rgba(53, 95, 110, 0.22);
+  --sr-paper: #e9efe4;
+  --sr-paper-deep: #dde6d7;
+  --sr-paper-soft: #f7faf3;
+  --sr-paper-glow-a: rgba(170, 160, 90, 0.2);
+  --sr-paper-glow-b: rgba(110, 150, 120, 0.18);
+  --sr-shelf-bg: linear-gradient(165deg, #f8fbf4, #e7eee1);
+  --sr-shelf-surface: rgba(45, 62, 48, 0.055);
+  --sr-shelf-surface-hover: rgba(45, 62, 48, 0.1);
+  --sr-shelf-input-bg: #fbfdf9;
+  --sr-shelf-active-bg: rgba(110, 100, 39, 0.15);
+  --sr-shelf-active-border: rgba(110, 100, 39, 0.42);
+  --sr-shelf-danger-bg: rgba(153, 72, 62, 0.08);
+  --sr-shelf-danger-border: rgba(153, 72, 62, 0.34);
+  --sr-shelf-danger-ink: #99483e;
+  --sr-shelf-scrim: rgba(28, 42, 32, 0.42);
+  --sr-shelf-shadow: 0 24px 60px rgba(35, 55, 40, 0.24);
+}
+
+.sr-root.is-light-theme {
+  color-scheme: light;
+  background:
+    radial-gradient(1100px 560px at 82% -12%, var(--sr-paper-glow-a), transparent 62%),
+    radial-gradient(900px 500px at 6% 110%, var(--sr-paper-glow-b), transparent 60%),
+    linear-gradient(180deg, var(--sr-paper) 0%, var(--sr-paper-deep) 100%);
+}
+
+.sr-root.is-light-theme ::selection {
+  background: color-mix(in srgb, var(--sr-gold) 30%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme :where(kbd) {
+  border-color: var(--sr-line);
+  background: color-mix(in srgb, var(--sr-ink) 6%, transparent);
+}
+
+/* ---- light top bar ---- */
+
+.sr-root.is-light-theme .sr-topbar {
+  background: color-mix(in srgb, var(--sr-paper-soft) 88%, transparent);
+}
+
+.sr-root.is-light-theme .sr-topbar::after {
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--sr-gold) 55%, transparent) 22%,
+    color-mix(in srgb, var(--sr-gold) 14%, transparent) 50%,
+    color-mix(in srgb, var(--sr-gold) 50%, transparent) 78%,
+    transparent
+  );
+}
+
+.sr-root.is-light-theme .sr-brand-seal {
+  border-color: color-mix(in srgb, var(--sr-gold) 46%, transparent);
+  background: linear-gradient(
+    160deg,
+    color-mix(in srgb, var(--sr-gold) 24%, transparent),
+    color-mix(in srgb, var(--sr-gold) 6%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5), 0 4px 14px rgba(75, 55, 25, 0.14);
+}
+
+.sr-root.is-light-theme .sr-top-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sr-ink) 15%, transparent);
+  background: color-mix(in srgb, var(--sr-ink) 7%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-dir-toggle {
+  border-color: var(--sr-line);
+  background: color-mix(in srgb, var(--sr-ink) 5%, transparent);
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-shelf-btn {
+  border-color: var(--sr-line-soft);
+  background: color-mix(in srgb, var(--sr-ink) 4%, transparent);
+  color: var(--sr-ink-soft);
+}
+
+.sr-root.is-light-theme .sr-shelf-btn:hover:not(:disabled),
+.sr-root.is-light-theme .sr-shelf-btn.is-open {
+  border-color: color-mix(in srgb, var(--sr-gold) 48%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 12%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-share-btn {
+  border-color: color-mix(in srgb, var(--sr-gold) 40%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-share-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sr-gold) 58%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 18%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-share-btn.is-ok {
+  border-color: color-mix(in srgb, var(--sr-mint) 48%, transparent);
+  background: color-mix(in srgb, var(--sr-mint) 12%, transparent);
+  color: var(--sr-mint);
+}
+
+.sr-root.is-light-theme .sr-share-btn.is-fail {
+  border-color: color-mix(in srgb, var(--sr-rose) 48%, transparent);
+  background: color-mix(in srgb, var(--sr-rose) 10%, transparent);
+  color: var(--sr-rose);
+}
+
+.sr-root.is-light-theme .sr-close-btn {
+  border-color: color-mix(in srgb, var(--sr-ink) 16%, transparent);
+  color: var(--sr-ink-soft);
+}
+
+.sr-root.is-light-theme .sr-version-pill {
+  border-color: var(--sr-line-soft);
+  background: color-mix(in srgb, var(--sr-ink) 5%, transparent);
+  color: var(--sr-muted);
+}
+
+/* ---- light directory ---- */
+
+.sr-root.is-light-theme .sr-sidebar {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--sr-paper-soft) 84%, transparent),
+    color-mix(in srgb, var(--sr-paper-deep) 78%, transparent)
+  );
+}
+
+.sr-root.is-light-theme .sr-icon-btn {
+  border-color: var(--sr-line-soft);
+  background: color-mix(in srgb, var(--sr-ink) 5%, transparent);
+  color: var(--sr-ink-soft);
+}
+
+.sr-root.is-light-theme .sr-icon-btn:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 42%, transparent);
+  background: color-mix(in srgb, var(--sr-ink) 8%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-search-input {
+  border-color: color-mix(in srgb, var(--sr-ink) 17%, transparent);
+  background: var(--sr-paper-soft);
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-search-input:focus {
+  border-color: color-mix(in srgb, var(--sr-gold) 65%, transparent);
+  background: var(--sr-paper-soft);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sr-gold) 16%, transparent);
+}
+
+.sr-root.is-light-theme .sr-search-clear:hover {
+  background: color-mix(in srgb, var(--sr-ink) 9%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-chapter-head:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sr-ink) 6%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-chapter-badge {
+  border-color: color-mix(in srgb, var(--sr-gold) 32%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 9%, transparent);
+  color: var(--sr-gold);
+}
+
+.sr-root.is-light-theme .sr-quest-list {
+  border-left-color: var(--sr-line-soft);
+}
+
+.sr-root.is-light-theme .sr-quest-item:hover {
+  background: color-mix(in srgb, var(--sr-ink) 6%, transparent);
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-quest-item.is-active {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sr-gold) 18%, transparent),
+    color-mix(in srgb, var(--sr-gold) 5%, transparent)
+  );
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-quest-active-dot {
+  background: var(--sr-gold-strong);
+  box-shadow: none;
+}
+
+.sr-root.is-light-theme .sr-mark {
+  background: color-mix(in srgb, var(--sr-gold) 24%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-dir-error-icon {
+  border-color: color-mix(in srgb, var(--sr-rose) 38%, transparent);
+  background: color-mix(in srgb, var(--sr-rose) 10%, transparent);
+  color: var(--sr-rose);
+}
+
+/* ---- light buttons ---- */
+
+.sr-root.is-light-theme .sr-btn--primary {
+  box-shadow: 0 8px 20px rgba(75, 55, 25, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.sr-root.is-light-theme .sr-btn--ghost {
+  border-color: color-mix(in srgb, var(--sr-ink) 20%, transparent);
+  background: color-mix(in srgb, var(--sr-ink) 5%, transparent);
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-btn--ghost:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sr-gold) 48%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+/* ---- light locator ---- */
+
+.sr-root.is-light-theme .sr-locator-wrap.is-sticky {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--sr-paper) 97%, transparent) 0%,
+    color-mix(in srgb, var(--sr-paper) 88%, transparent) 68%,
+    transparent 100%
+  );
+}
+
+.sr-root.is-light-theme .sr-locator {
+  border-color: color-mix(in srgb, var(--sr-gold) 38%, transparent);
+  background: linear-gradient(
+    135deg,
+    var(--sr-paper-soft),
+    color-mix(in srgb, var(--sr-gold) 8%, var(--sr-paper-soft))
+  );
+  box-shadow: 0 12px 28px rgba(75, 55, 25, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.sr-root.is-light-theme .sr-locator.is-ambiguous {
+  border-color: color-mix(in srgb, var(--sr-gold) 56%, transparent);
+}
+
+.sr-root.is-light-theme .sr-locator.is-miss-text,
+.sr-root.is-light-theme .sr-locator.is-miss-beat,
+.sr-root.is-light-theme .sr-locator.is-release-mismatch {
+  border-color: color-mix(in srgb, var(--sr-rose) 44%, transparent);
+  background: linear-gradient(
+    135deg,
+    var(--sr-paper-soft),
+    color-mix(in srgb, var(--sr-rose) 8%, var(--sr-paper-soft))
+  );
+}
+
+.sr-root.is-light-theme .sr-locator-icon {
+  border-color: color-mix(in srgb, var(--sr-gold) 36%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 15%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-locator.is-miss-text .sr-locator-icon,
+.sr-root.is-light-theme .sr-locator.is-miss-beat .sr-locator-icon,
+.sr-root.is-light-theme .sr-locator.is-release-mismatch .sr-locator-icon {
+  border-color: color-mix(in srgb, var(--sr-rose) 36%, transparent);
+  background: color-mix(in srgb, var(--sr-rose) 10%, transparent);
+  color: var(--sr-rose);
+}
+
+.sr-root.is-light-theme .sr-mini-btn {
+  border-color: color-mix(in srgb, var(--sr-gold) 38%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-mini-btn:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 60%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 18%, transparent);
+  color: var(--sr-ink-strong);
+}
+
+/* ---- light inline controls ---- */
+
+.sr-root.is-light-theme .sr-repeat-badge {
+  border-color: color-mix(in srgb, var(--sr-ink) 16%, transparent);
+  background: color-mix(in srgb, var(--sr-ink) 5%, transparent);
+  color: var(--sr-muted);
+}
+
+.sr-root.is-light-theme .sr-repeat-badge.is-toggle:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 46%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-repeat-badge.is-static {
+  border-color: color-mix(in srgb, var(--sr-gold) 32%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 9%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-cut-line .sr-repeat-badge {
+  border-color: color-mix(in srgb, var(--sr-blue) 26%, transparent);
+  background: color-mix(in srgb, var(--sr-blue) 7%, transparent);
+  color: var(--sr-blue);
+}
+
+.sr-root.is-light-theme .sr-cut-line .sr-repeat-badge.is-toggle:hover {
+  border-color: color-mix(in srgb, var(--sr-blue) 52%, transparent);
+  background: color-mix(in srgb, var(--sr-blue) 13%, transparent);
+  color: var(--sr-blue-soft);
+}
+
+.sr-root.is-light-theme .sr-trans-toggle {
+  border-color: color-mix(in srgb, var(--sr-ink) 15%, transparent);
+  background: color-mix(in srgb, var(--sr-ink) 4%, transparent);
+  color: var(--sr-muted);
+}
+
+.sr-root.is-light-theme .sr-trans-toggle:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 46%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-trans-toggle.is-open {
+  border-color: color-mix(in srgb, var(--sr-gold) 55%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 14%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-cut-line .sr-trans-toggle {
+  border-color: color-mix(in srgb, var(--sr-blue) 25%, transparent);
+  background: color-mix(in srgb, var(--sr-blue) 6%, transparent);
+  color: var(--sr-blue);
+}
+
+.sr-root.is-light-theme .sr-cut-line .sr-trans-toggle:hover,
+.sr-root.is-light-theme .sr-cut-line .sr-trans-toggle.is-open {
+  border-color: color-mix(in srgb, var(--sr-blue) 52%, transparent);
+  background: color-mix(in srgb, var(--sr-blue) 13%, transparent);
+  color: var(--sr-blue-soft);
+}
+
+.sr-root.is-light-theme .sr-trans-toggle--card {
+  border-color: transparent;
+  background: transparent;
+  color: var(--sr-faint);
+}
+
+.sr-root.is-light-theme .sr-trans-toggle--card:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 42%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 9%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-trans-toggle--card.is-open {
+  border-color: color-mix(in srgb, var(--sr-gold) 50%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 12%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-bookmark-btn {
+  border-color: color-mix(in srgb, var(--sr-ink) 15%, transparent);
+  background: color-mix(in srgb, var(--sr-ink) 4%, transparent);
+  color: var(--sr-faint);
+}
+
+.sr-root.is-light-theme .sr-bookmark-btn:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 46%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 11%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-bookmark-btn.is-active {
+  border-color: color-mix(in srgb, var(--sr-gold) 55%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 15%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-bookmark-btn--card {
+  border-color: transparent;
+  background: transparent;
+  color: var(--sr-faint);
+}
+
+.sr-root.is-light-theme .sr-bookmark-btn--card:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 40%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 9%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-bookmark-btn--card.is-active {
+  border-color: color-mix(in srgb, var(--sr-gold) 48%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 13%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-cut-line .sr-bookmark-btn {
+  border-color: color-mix(in srgb, var(--sr-blue) 25%, transparent);
+  background: color-mix(in srgb, var(--sr-blue) 6%, transparent);
+  color: var(--sr-blue);
+}
+
+.sr-root.is-light-theme .sr-cut-line .sr-bookmark-btn:hover,
+.sr-root.is-light-theme .sr-cut-line .sr-bookmark-btn.is-active {
+  border-color: color-mix(in srgb, var(--sr-blue) 52%, transparent);
+  background: color-mix(in srgb, var(--sr-blue) 14%, transparent);
+  color: var(--sr-blue-soft);
+}
+
+/* ---- light article ---- */
+
+.sr-root.is-light-theme .sr-quest-title {
+  text-shadow: 0 2px 18px rgba(255, 255, 255, 0.55);
+}
+
+.sr-root.is-light-theme .sr-ornament-line {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sr-gold) 45%, transparent),
+    color-mix(in srgb, var(--sr-gold) 5%, transparent)
+  );
+}
+
+.sr-root.is-light-theme .sr-ornament-line:last-child {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sr-gold) 5%, transparent),
+    color-mix(in srgb, var(--sr-gold) 45%, transparent)
+  );
+}
+
+.sr-root.is-light-theme .sr-empty-quest {
+  border-color: var(--sr-line);
+}
+
+.sr-root.is-light-theme .sr-avatar {
+  border-color: color-mix(in srgb, var(--sr-gold) 44%, transparent);
+  background: radial-gradient(
+    circle at 30% 25%,
+    color-mix(in srgb, var(--sr-gold) 26%, transparent),
+    color-mix(in srgb, var(--sr-gold) 6%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-avatar.tone-1 {
+  border-color: color-mix(in srgb, var(--sr-blue) 44%, transparent);
+  background: radial-gradient(
+    circle at 30% 25%,
+    color-mix(in srgb, var(--sr-blue) 24%, transparent),
+    color-mix(in srgb, var(--sr-blue) 6%, transparent)
+  );
+  color: var(--sr-blue);
+}
+
+.sr-root.is-light-theme .sr-avatar.tone-2 {
+  border-color: color-mix(in srgb, var(--sr-rose) 42%, transparent);
+  background: radial-gradient(
+    circle at 30% 25%,
+    color-mix(in srgb, var(--sr-rose) 22%, transparent),
+    color-mix(in srgb, var(--sr-rose) 6%, transparent)
+  );
+  color: var(--sr-rose);
+}
+
+.sr-root.is-light-theme .sr-avatar.tone-3 {
+  border-color: color-mix(in srgb, var(--sr-mint) 42%, transparent);
+  background: radial-gradient(
+    circle at 30% 25%,
+    color-mix(in srgb, var(--sr-mint) 22%, transparent),
+    color-mix(in srgb, var(--sr-mint) 6%, transparent)
+  );
+  color: var(--sr-mint);
+}
+
+.sr-root.is-light-theme .sr-avatar.tone-4 {
+  border-color: rgba(110, 85, 160, 0.4);
+  background: radial-gradient(
+    circle at 30% 25%,
+    rgba(110, 85, 160, 0.2),
+    rgba(110, 85, 160, 0.05)
+  );
+  color: #5e4a8a;
+}
+
+.sr-root.is-light-theme .sr-dialogue.is-narration .sr-dialogue-body {
+  border-left-color: color-mix(in srgb, var(--sr-ink) 18%, transparent);
+}
+
+.sr-root.is-light-theme .sr-dialogue.is-narration .sr-text {
+  color: var(--sr-ink-soft);
+}
+
+.sr-root.is-light-theme .sr-card {
+  border-color: var(--sr-line-soft);
+}
+
+.sr-root.is-light-theme .sr-card .sr-text {
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-journal {
+  border-color: color-mix(in srgb, var(--sr-blue) 24%, transparent);
+  border-left-color: color-mix(in srgb, var(--sr-blue) 68%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--sr-blue) 12%, var(--sr-paper-soft)),
+    color-mix(in srgb, var(--sr-blue) 5%, var(--sr-paper-soft))
+  );
+}
+
+.sr-root.is-light-theme .sr-journal .sr-card-label {
+  color: var(--sr-blue);
+}
+
+.sr-root.is-light-theme .sr-journal .sr-text {
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-todo {
+  border-color: color-mix(in srgb, var(--sr-mint) 25%, transparent);
+  border-left-color: color-mix(in srgb, var(--sr-mint) 65%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--sr-mint) 11%, var(--sr-paper-soft)),
+    color-mix(in srgb, var(--sr-mint) 4%, var(--sr-paper-soft))
+  );
+}
+
+.sr-root.is-light-theme .sr-todo .sr-card-label {
+  color: var(--sr-mint);
+}
+
+.sr-root.is-light-theme .sr-todo .sr-text {
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-choice {
+  border-color: color-mix(in srgb, var(--sr-gold) 34%, transparent);
+  border-left-color: color-mix(in srgb, var(--sr-gold) 75%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--sr-gold) 13%, var(--sr-paper-soft)),
+    color-mix(in srgb, var(--sr-gold) 5%, var(--sr-paper-soft))
+  );
+}
+
+.sr-root.is-light-theme .sr-choice .sr-card-label {
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-choice .sr-text {
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-cg {
+  border-color: color-mix(in srgb, var(--sr-blue) 30%, transparent);
+  border-left-color: color-mix(in srgb, var(--sr-blue) 70%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--sr-blue) 13%, var(--sr-paper-soft)),
+    color-mix(in srgb, var(--sr-ink) 5%, var(--sr-paper-soft))
+  );
+}
+
+.sr-root.is-light-theme .sr-cg .sr-card-label {
+  color: var(--sr-blue);
+}
+
+.sr-root.is-light-theme .sr-cg-title {
+  color: var(--sr-ink-strong);
+}
+
+.sr-root.is-light-theme .sr-other {
+  border-color: var(--sr-line-soft);
+  background: color-mix(in srgb, var(--sr-ink) 5%, var(--sr-paper-soft));
+}
+
+.sr-root.is-light-theme .sr-cutscene {
+  border-color: var(--sr-line-blue);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--sr-blue) 8%, var(--sr-paper-soft)),
+    color-mix(in srgb, var(--sr-blue) 4%, var(--sr-paper-soft))
+  );
+  box-shadow: 0 16px 36px rgba(75, 55, 25, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+.sr-root.is-light-theme .sr-cutscene::before {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--sr-blue) 75%, transparent),
+    color-mix(in srgb, var(--sr-blue) 10%, transparent)
+  );
+}
+
+.sr-root.is-light-theme .sr-cutscene-head {
+  border-bottom-color: color-mix(in srgb, var(--sr-blue) 22%, transparent);
+}
+
+.sr-root.is-light-theme .sr-cut-line .sr-text {
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-boundary-rule {
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--sr-gold) 40%, transparent)
+  );
+}
+
+.sr-root.is-light-theme .sr-boundary-rule:last-child {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sr-gold) 40%, transparent),
+    transparent
+  );
+}
+
+.sr-root.is-light-theme .sr-beat.is-located,
+.sr-root.is-light-theme .sr-cut-line.is-located,
+.sr-root.is-light-theme .sr-cutscene-head.is-located,
+.sr-root.is-light-theme .sr-boundary.is-located {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sr-gold) 20%, transparent),
+    color-mix(in srgb, var(--sr-gold) 7%, transparent) 62%,
+    transparent 100%
+  );
+  box-shadow: inset 3px 0 0 var(--sr-gold-strong),
+    0 0 0 1px color-mix(in srgb, var(--sr-gold) 22%, transparent);
+}
+
+.sr-root.is-light-theme .sr-beat.is-match,
+.sr-root.is-light-theme .sr-cut-line.is-match,
+.sr-root.is-light-theme .sr-cutscene-head.is-match,
+.sr-root.is-light-theme .sr-boundary.is-match {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--sr-gold) 11%, transparent),
+    color-mix(in srgb, var(--sr-gold) 4%, transparent) 60%,
+    transparent
+  );
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--sr-gold) 55%, transparent);
+}
+
+.sr-root.is-light-theme .sr-pager-btn {
+  border-color: var(--sr-line-soft);
+  background: linear-gradient(
+    160deg,
+    var(--sr-paper-soft),
+    color-mix(in srgb, var(--sr-gold) 4%, var(--sr-paper-soft))
+  );
+}
+
+.sr-root.is-light-theme .sr-pager-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sr-gold) 45%, transparent);
+  background: var(--sr-paper-soft);
+}
+
+/* ---- light states / welcome / floating controls ---- */
+
+.sr-root.is-light-theme .sr-state-icon {
+  border-color: color-mix(in srgb, var(--sr-rose) 36%, transparent);
+  background: radial-gradient(
+    circle at 35% 30%,
+    color-mix(in srgb, var(--sr-rose) 16%, transparent),
+    color-mix(in srgb, var(--sr-rose) 5%, transparent)
+  );
+  color: var(--sr-rose);
+}
+
+.sr-root.is-light-theme .sr-spinner {
+  border-color: color-mix(in srgb, var(--sr-gold) 32%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 6%, transparent);
+}
+
+.sr-root.is-light-theme .sr-spinner span {
+  border-color: color-mix(in srgb, var(--sr-gold) 25%, transparent);
+  border-top-color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-sk {
+  background: color-mix(in srgb, var(--sr-ink) 8%, transparent);
+}
+
+.sr-root.is-light-theme .sr-sk::after {
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--sr-ink) 10%, transparent),
+    transparent
+  );
+}
+
+.sr-root.is-light-theme .sr-sk-orb {
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--sr-gold) 30%, transparent),
+    transparent
+  );
+}
+
+.sr-root.is-light-theme .sr-welcome-emblem {
+  border-color: color-mix(in srgb, var(--sr-gold) 40%, transparent);
+  background: radial-gradient(
+    circle at 35% 30%,
+    color-mix(in srgb, var(--sr-gold) 22%, transparent),
+    color-mix(in srgb, var(--sr-gold) 5%, transparent)
+  );
+  box-shadow: 0 20px 46px rgba(75, 55, 25, 0.16), inset 0 0 0 6px rgba(255, 255, 255, 0.35);
+}
+
+.sr-root.is-light-theme .sr-welcome-notice {
+  border-color: color-mix(in srgb, var(--sr-rose) 36%, transparent);
+  background: color-mix(in srgb, var(--sr-rose) 9%, var(--sr-paper-soft));
+  color: var(--sr-rose);
+}
+
+.sr-root.is-light-theme .sr-welcome-error {
+  color: var(--sr-rose);
+}
+
+.sr-root.is-light-theme .sr-continue-card {
+  border-color: color-mix(in srgb, var(--sr-gold) 38%, transparent);
+  background: linear-gradient(
+    135deg,
+    var(--sr-paper-soft),
+    color-mix(in srgb, var(--sr-gold) 8%, var(--sr-paper-soft))
+  );
+  box-shadow: 0 14px 32px rgba(75, 55, 25, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  color: var(--sr-ink);
+}
+
+.sr-root.is-light-theme .sr-continue-card:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 60%, transparent);
+  background: linear-gradient(
+    135deg,
+    var(--sr-paper-soft),
+    color-mix(in srgb, var(--sr-gold) 12%, var(--sr-paper-soft))
+  );
+  box-shadow: 0 18px 38px rgba(75, 55, 25, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+.sr-root.is-light-theme .sr-continue-icon {
+  border-color: color-mix(in srgb, var(--sr-gold) 36%, transparent);
+  background: radial-gradient(
+    circle at 34% 28%,
+    color-mix(in srgb, var(--sr-gold) 22%, transparent),
+    color-mix(in srgb, var(--sr-gold) 5%, transparent)
+  );
+}
+
+.sr-root.is-light-theme .sr-backtop {
+  border-color: color-mix(in srgb, var(--sr-gold) 36%, transparent);
+  background: color-mix(in srgb, var(--sr-paper-soft) 94%, transparent);
+  box-shadow: 0 10px 26px rgba(75, 55, 25, 0.2);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-backtop:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 58%, transparent);
+  background: var(--sr-paper-soft);
+}
+
+.sr-root.is-light-theme .sr-backdrop {
+  background: color-mix(in srgb, var(--sr-ink) 38%, transparent);
+}
+
+.sr-root.is-light-theme .sr-toast {
+  border-color: color-mix(in srgb, var(--sr-gold) 40%, transparent);
+  background: color-mix(in srgb, var(--sr-paper-soft) 96%, transparent);
+  box-shadow: 0 18px 40px rgba(75, 55, 25, 0.24);
+}
+
+.sr-root.is-light-theme .sr-toast.is-fail {
+  border-color: color-mix(in srgb, var(--sr-rose) 42%, transparent);
+}
+
+.sr-root.is-light-theme .sr-toast-icon {
+  background: color-mix(in srgb, var(--sr-mint) 14%, transparent);
+  color: var(--sr-mint);
+}
+
+.sr-root.is-light-theme .sr-toast.is-fail .sr-toast-icon {
+  background: color-mix(in srgb, var(--sr-rose) 12%, transparent);
+  color: var(--sr-rose);
+}
+
+/* ---- LineTranslations light surfaces (text colors inherit --sr-* via --lt-*) ---- */
+
+.sr-root.is-light-theme :deep(.lt-panel) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--sr-paper-soft) 96%, transparent),
+    color-mix(in srgb, var(--sr-gold) 4%, var(--sr-paper-soft))
+  );
+  box-shadow: 0 10px 24px rgba(75, 55, 25, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+.sr-root.is-light-theme :deep(.lt-kicker) {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sr-gold) 15%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-close) {
+  background: color-mix(in srgb, var(--sr-ink) 5%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-close:hover) {
+  border-color: color-mix(in srgb, var(--sr-gold) 55%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 12%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme :deep(.lt-state) {
+  background: color-mix(in srgb, var(--sr-ink) 4%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-error) {
+  border-color: color-mix(in srgb, var(--sr-rose) 36%, transparent);
+  background: color-mix(in srgb, var(--sr-rose) 8%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-state-badge.is-error) {
+  border-color: color-mix(in srgb, var(--sr-rose) 40%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-spinner) {
+  border-color: color-mix(in srgb, var(--sr-gold) 25%, transparent);
+  border-top-color: var(--sr-gold);
+}
+
+.sr-root.is-light-theme :deep(.lt-action) {
+  border-color: color-mix(in srgb, var(--sr-gold) 45%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme :deep(.lt-action:hover) {
+  border-color: color-mix(in srgb, var(--sr-gold) 62%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 18%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-lang) {
+  border-left-color: color-mix(in srgb, var(--sr-gold) 55%, transparent);
+  background: linear-gradient(
+    160deg,
+    color-mix(in srgb, var(--sr-ink) 4%, transparent),
+    color-mix(in srgb, var(--sr-ink) 2%, transparent)
+  );
+}
+
+.sr-root.is-light-theme :deep(.lt-lang.lt-en) {
+  border-left-color: color-mix(in srgb, var(--sr-blue) 50%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-en .lt-lang-badge),
+.sr-root.is-light-theme :deep(.lt-raw-item .lt-lang-badge.is-en) {
+  border-color: color-mix(in srgb, var(--sr-blue) 34%, transparent);
+}
+
+.sr-root.is-light-theme :deep(.lt-original-body) {
+  border-left-color: color-mix(in srgb, var(--sr-gold) 35%, transparent);
+}
+
+/* ==========================================================================
+ * Completed-only mode, completion toggle, locked state & source choices
+ * ========================================================================== */
+
+.sr-progress-row {
+  display: flex;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.sr-progress-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--sr-line-soft);
+  border-radius: 999px;
+  background: rgba(233, 227, 215, 0.03);
+  color: var(--sr-muted);
+  font-family: var(--sr-sans);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.sr-progress-toggle .sr-icon {
+  width: 1.05em;
+  height: 1.05em;
+  color: var(--sr-faint);
+}
+
+.sr-progress-toggle:hover {
+  border-color: rgba(226, 193, 127, 0.42);
+  background: rgba(226, 193, 127, 0.09);
+  color: var(--sr-gold-strong);
+}
+
+.sr-progress-toggle.is-on {
+  border-color: rgba(226, 193, 127, 0.46);
+  background: rgba(226, 193, 127, 0.13);
+  color: var(--sr-gold-strong);
+}
+
+.sr-progress-toggle.is-on .sr-icon {
+  color: var(--sr-gold-strong);
+}
+
+.sr-progress-state {
+  color: var(--sr-faint);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+
+.sr-progress-toggle.is-on .sr-progress-state {
+  color: var(--sr-gold);
+}
+
+.sr-dir-empty-hint {
+  max-width: 230px;
+  color: var(--sr-faint);
+  font-size: 11.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.sr-complete-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  margin-left: auto;
+  padding: 0 11px;
+  border: 1px solid var(--sr-line-soft);
+  border-radius: 999px;
+  background: rgba(233, 227, 215, 0.03);
+  color: var(--sr-muted);
+  font-family: var(--sr-sans);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+}
+
+.sr-complete-btn .sr-icon {
+  width: 1.05em;
+  height: 1.05em;
+}
+
+.sr-complete-btn:hover:not(:disabled) {
+  border-color: rgba(226, 193, 127, 0.44);
+  background: rgba(226, 193, 127, 0.09);
+  color: var(--sr-gold-strong);
+}
+
+.sr-complete-btn.is-done {
+  border-color: color-mix(in srgb, var(--sr-mint) 44%, transparent);
+  background: color-mix(in srgb, var(--sr-mint) 12%, transparent);
+  color: var(--sr-mint);
+}
+
+.sr-complete-btn.is-done:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sr-mint) 62%, transparent);
+  background: color-mix(in srgb, var(--sr-mint) 17%, transparent);
+  color: var(--sr-mint);
+}
+
+.sr-complete-btn:disabled {
+  opacity: 0.42;
+}
+
+.sr-state--progress-locked .sr-state-icon {
+  border-color: color-mix(in srgb, var(--sr-gold) 40%, transparent);
+  background: radial-gradient(
+    circle at 35% 30%,
+    color-mix(in srgb, var(--sr-gold) 20%, transparent),
+    color-mix(in srgb, var(--sr-gold) 5%, transparent)
+  );
+  color: var(--sr-gold-strong);
+  font-size: 21px;
+}
+
+.sr-state--progress-locked .sr-state-title:focus,
+.sr-state--progress-locked .sr-state-title:focus-visible {
+  outline: none;
+}
+
+.sr-state--progress-locked .sr-state-actions {
+  max-width: 560px;
+}
+
+.sr-state--progress-locked .sr-state-hint {
+  margin-top: 16px;
+  max-width: 460px;
+}
+
+.sr-choices {
+  margin-top: 10px;
+  padding: 9px 11px 9px;
+  border: 1px dashed rgba(226, 193, 127, 0.3);
+  border-radius: 10px;
+  background: rgba(226, 193, 127, 0.055);
+}
+
+.sr-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sr-choice-option {
+  position: relative;
+  padding-left: 14px;
+  color: var(--sr-ink);
+  font-family: var(--sr-serif);
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.sr-choice-option::before {
+  content: "";
+  position: absolute;
+  top: 0.64em;
+  left: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--sr-gold);
+  opacity: 0.85;
+}
+
+.sr-choice-note {
+  margin-top: 7px;
+  color: var(--sr-muted);
+  font-family: var(--sr-sans);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .sr-progress-toggle {
+    min-height: 40px;
+    padding: 0 12px;
+    font-size: 11.5px;
+  }
+
+  .sr-complete-btn {
+    height: 40px;
+    padding: 0 12px;
+    font-size: 11.5px;
+  }
+
+  .sr-choice-option {
+    font-size: 14px;
+    line-height: 1.7;
+  }
+
+  .sr-choice-note {
+    font-size: 11px;
+  }
+
+  .sr-choices {
+    padding: 9px 10px;
+  }
+}
+
+.sr-root.is-light-theme .sr-progress-toggle {
+  border-color: var(--sr-line-soft);
+  background: color-mix(in srgb, var(--sr-ink) 4%, transparent);
+  color: var(--sr-muted);
+}
+
+.sr-root.is-light-theme .sr-progress-toggle:hover {
+  border-color: color-mix(in srgb, var(--sr-gold) 45%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-progress-toggle.is-on {
+  border-color: color-mix(in srgb, var(--sr-gold) 52%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 13%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-progress-toggle .sr-icon {
+  color: var(--sr-faint);
+}
+
+.sr-root.is-light-theme .sr-progress-toggle.is-on .sr-icon {
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-progress-state {
+  color: var(--sr-faint);
+}
+
+.sr-root.is-light-theme .sr-progress-toggle.is-on .sr-progress-state {
+  color: var(--sr-gold);
+}
+
+.sr-root.is-light-theme .sr-complete-btn {
+  border-color: var(--sr-line-soft);
+  background: color-mix(in srgb, var(--sr-ink) 4%, transparent);
+  color: var(--sr-muted);
+}
+
+.sr-root.is-light-theme .sr-complete-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sr-gold) 45%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 10%, transparent);
+  color: var(--sr-gold-strong);
+}
+
+.sr-root.is-light-theme .sr-complete-btn.is-done {
+  border-color: color-mix(in srgb, var(--sr-mint) 45%, transparent);
+  background: color-mix(in srgb, var(--sr-mint) 12%, transparent);
+  color: var(--sr-mint);
+}
+
+.sr-root.is-light-theme .sr-choices {
+  border-color: color-mix(in srgb, var(--sr-gold) 38%, transparent);
+  background: color-mix(in srgb, var(--sr-gold) 7%, var(--sr-paper-soft));
 }
 </style>
